@@ -91,10 +91,9 @@ jobs:
       # source and the binary is cached by pin and runner OS. The pin is a release tag (no `v`
       # prefix) or, when `XEZIM_REV` is set, a commit of main. Until a release after 0.11.7, CI
       # builds a commit of main, because the `$stop` fix is in no release; the weekly bump returns
-      # to a tag at the next release. It
-      # needs Rust 1.100 or newer; the toolchain on the runner is not pinned by the image, so a
-      # cache miss first updates it to the current stable release (minimal profile). Its build
-      # script runs `clang` and `llvm-ar` (the defaults of its own `.cargo/config.toml`, which
+      # to a tag at the next release. It needs Rust 1.100 or newer; the toolchain on the runner is
+      # not pinned by the image, so a cache miss first updates it to the current stable release
+      # (minimal profile). Its build script runs `clang` and `llvm-ar` (the defaults of its own `.cargo/config.toml`, which
       # `cargo install --git` does not read), so a cache miss also installs Clang and LLVM and
       # names them in `CC`, `CXX`, `AR` and `RANLIB`, as upstream CI does. A cache hit skips the
       # toolchain, these tools and the build (about six minutes). Upstream commits no Cargo.lock,
