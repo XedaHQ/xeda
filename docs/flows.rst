@@ -3251,11 +3251,12 @@ xezim
 -----
 
 ``xezim`` compiles and simulates Verilog and SystemVerilog in one process. The flow needs
-``xezim`` 0.11.7 built from main at commit 6b5a603d (2026-12-04) or later, or a
-later release. The 0.11.7 release tag is refused: it reports a ``$stop`` as a ``$finish``.
-Upstream ships no binaries: build ``xezim`` from source with Cargo and put it on ``PATH``. The
-flow supports cocotb, UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The flow is experimental
-(see :doc:`stability`).
+``xezim`` 0.11.7 built from a Git checkout of main at commit 6b5a603d (2026-12-04) or later, or
+a later release. The 0.11.7 release tag is refused: it reports a ``$stop`` as a ``$finish``. A
+build of 0.11.7 that gives no commit date in ``xezim -V`` is refused too. Upstream ships no
+binaries: build ``xezim`` from source with Cargo and put it on ``PATH``. The flow supports
+cocotb, UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The flow is
+experimental (see :doc:`stability`).
 
 * A run passes on the end line that ``xezim`` writes in this run, and on its diagnostics. The
   line comes after all output of the design, so output of the design cannot stand in for it.

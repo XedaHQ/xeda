@@ -1370,12 +1370,29 @@ def test_a_build_of_the_release_tag_is_refused(monkeypatch: pytest.MonkeyPatch) 
     [
         ("0.11.7", "git ff1c120a (2026-12-06T23:40:03-08:00)"),
         ("0.11.7", "git 6b5a603d (2026-12-05T07:12:32+00:00)"),  # the same instant, in UTC
-        ("0.11.7", "git unknown (unknown)"),
-        ("0.11.7", "git abc (not a date)"),
         ("0.11.8", "git 76251c09 (2026-11-21T16:15:20-08:00)"),
+        ("0.11.8", "git unknown (unknown)"),
     ],
 )
-def test_a_build_with_the_fix_or_without_a_date_is_accepted(
+def test_a_build_with_the_fix_or_of_a_later_release_is_accepted(
     monkeypatch: pytest.MonkeyPatch, version: str, git_line: str
 ) -> None:
     _tool(monkeypatch, version, git_line)
+
+
+@pytest.mark.parametrize(
+    "git_line",
+    [
+        "git unknown (unknown)",  # a build without Git, such as one of the tag's source archive
+        "git abc (not a date)",
+        "git abc (2026-12-06T23:40:03)",  # no time zone
+        "",
+    ],
+)
+def test_a_build_of_0_11_7_without_a_readable_date_is_refused(
+    monkeypatch: pytest.MonkeyPatch, git_line: str
+) -> None:
+    """Without a commit date, nothing shows that the build has the `$stop` fix."""
+    with pytest.raises(ToolException) as raised:
+        _tool(monkeypatch, "0.11.7", git_line)
+    assert "6b5a603d" in str(raised.value) and "Git checkout" in str(raised.value)

@@ -183,9 +183,10 @@ The `metrics` of `results.json` hold `sim.evidence` (the normalized record), `si
   `vivado_sim` and `vivado_postsynth_sim` refuse an SDF file when neither `sdf.root` nor `tb.uut`
   is set. `prerun_time` opens the SAIF after the pre-run (the VCD
   starts at time 0).
-- `xezim` has no binaries upstream: build it from source with Cargo; the flow needs 0.11.7 built from main at
-  commit 6b5a603d (2026-12-04) or later, or a later release. The 0.11.7 tag is refused. `stop_time` must be a positive whole number of nanoseconds. Without it, the 100 ms default
-  limit is lifted. A run that a signal stopped fails, and so does a `$stop` and a `[xezim][fatal]`
+- `xezim` has no binaries upstream: build it from source with Cargo. The flow needs 0.11.7 built
+  from a Git checkout of main at commit 6b5a603d (2026-12-04) or later, or a later release. The
+  0.11.7 tag, and a build that gives no commit date, are refused. `stop_time` must be a positive
+  whole number of nanoseconds. Without it, the 100 ms default limit is lifted. A run that a signal stopped fails, and so does a `$stop` and a `[xezim][fatal]`
   line. `Error: cannot save` and `Error: cannot restart from` are error events: they fail the run
   at the default `fail_severity` (`error`) and are subject to it. A failed `--restore` exits with
   status 1. A `save_at` that saved no checkpoint is rejected. An otherwise passing run is rejected
