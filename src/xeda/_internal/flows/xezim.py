@@ -467,8 +467,8 @@ class Xezim(SimFlow):
             [],
             description="Extra arguments for `xezim`, placed before the source files. A file "
             "that an argument names is no input of the run. xezim ignores an option that it does "
-            "not know, with a warning, and Xeda rejects the run on that warning, whatever "
-            "`fail_severity` is.",
+            "not know, with a warning, and Xeda rejects an otherwise passing run on that warning, "
+            "whatever `fail_severity` is.",
         )
 
     @cached_property
@@ -717,7 +717,8 @@ class Xezim(SimFlow):
 
     def check_results(self) -> bool:
         """Judge the run, and reject a run that was to save a checkpoint and saved none, or was
-        to annotate delays and annotated none, or that xezim ignored an option of `xezim_flags`."""
+        to annotate delays and annotated none, or that xezim ignored an option of `xezim_flags`.
+        Each check applies only to a run that passed so far."""
         assert isinstance(self.settings, self.Settings)
         passed = super().check_results()
         if passed:

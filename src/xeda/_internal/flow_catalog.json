@@ -12621,7 +12621,7 @@
       "xezim_flags": {
         "children": false,
         "assignable": true,
-        "help": "Extra arguments for `xezim`, placed before the source files. A file that an argument names is no input of the run. xezim ignores an option that it does not know, with a warning, and Xeda rejects the run on that warning, whatever `fail_severity` is."
+        "help": "Extra arguments for `xezim`, placed before the source files. A file that an argument names is no input of the run. xezim ignores an option that it does not know, with a warning, and Xeda rejects an otherwise passing run on that warning, whatever `fail_severity` is."
       }
     },
     "default_producers": [

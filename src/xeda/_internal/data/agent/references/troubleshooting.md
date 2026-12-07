@@ -188,9 +188,10 @@ The `metrics` of `results.json` hold `sim.evidence` (the normalized record), `si
   limit is lifted. A run that a signal stopped fails, and so does a `$stop` and a `[xezim][fatal]`
   line. `Error: cannot save` and `Error: cannot restart from` are error events: they fail the run
   at the default `fail_severity` (`error`) and are subject to it. A failed `--restore` exits with
-  status 1. A `save_at` that saved no checkpoint is rejected. An option that `xezim` does not know
-  (`xezim_flags`) is always rejected, with cocotb too and at any `fail_severity`. `restore` needs
-  a checkpoint outside the run directory: copy it next to the design. `sdf_file` paths are dotted paths from the simulation top (`uut.u1`), and a run
+  status 1. A `save_at` that saved no checkpoint is rejected. An otherwise passing run is rejected
+  when `xezim_flags` holds an option that `xezim` does not know, with cocotb too and at any
+  `fail_severity`. `restore` needs a checkpoint outside the run directory: copy it next to the
+  design. `sdf_file` paths are dotted paths from the simulation top (`uut.u1`), and a run
   that annotates no signal fails. `uvm: true` needs `XEZIM_UVM_DIR`. `vcd` needs `$dumpfile` and
   `$dumpvars` in the testbench and is refused with cocotb: use `fst`.
 - `vcs` has no `ucli` setting (Xeda always runs VCS with `-ucli`); `ucli_script` sets the

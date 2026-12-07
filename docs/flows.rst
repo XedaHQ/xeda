@@ -3273,14 +3273,15 @@ UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The fl
   A testbench ends a run with ``$finish``, and reports a failure with ``$error`` or ``$fatal``, or
   a UVM error or fatal report.
 * ``xezim`` ignores an option that it does not know and prints ``Warning: unknown flag``. Xeda
-  rejects the run for that line, whatever ``fail_severity`` is and also with cocotb. Fix
-  ``xezim_flags``. A failed ``--restore`` makes ``xezim`` exit with status 1.
+  rejects an otherwise passing run for that line, whatever ``fail_severity`` is and also with
+  cocotb. Fix ``xezim_flags``. A failed ``--restore`` makes ``xezim`` exit with status 1.
 * A run that a signal stops fails: ``xezim`` exits with status 130 (SIGINT) or 143 (SIGTERM).
 * ``plusargs`` are the ``+NAME`` and ``+NAME=VALUE`` arguments that ``$test$plusargs`` and
   ``$value$plusargs`` read. Xeda puts them after the sources. ``random_seed`` sets ``+seed``.
 * A C or C++ design source (extensions ``.c``, ``.C``, ``.cc``, ``.cpp``, ``.cxx`` and ``.c++``)
   goes to ``xezim`` on its command line, which compiles it for DPI. Planning refuses another
-  extension for a source of type ``C`` or ``Cpp``. ``-CFLAGS`` and ``-LDFLAGS`` in
+  extension for a source of type ``C`` or ``Cpp``. A generated source has no file name at
+  planning, so Xeda checks its extension after the generator runs, and the run fails there. ``-CFLAGS`` and ``-LDFLAGS`` in
   ``xezim_flags`` add compiler and linker arguments. ``xezim`` caches the build, and Xeda sets
   ``XEZIM_CACHE_DIR`` so that the cache lies in the run directory (``xezim_cache``) and nothing
   is written below the home directory of the user.
