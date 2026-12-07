@@ -311,6 +311,7 @@ class Xezim(SimFlow):
     experimental = True
     executables = ("xezim",)
     locator_variables = ("XEZIM_UVM_DIR", "XEZIM_UVM_VERSION")
+    simulated_time_fields = ("stop_time", "save_at")
 
     #: cocotb has no library of its own for xezim. Its library for VCS is a plain VPI client.
     cocotb_sim_name = "vcs"
@@ -466,9 +467,8 @@ class Xezim(SimFlow):
     @classmethod
     def check_settings_supported(cls, settings: Flow.Settings) -> None:
         """Refuse what xezim cannot take: a `stop_time` that is no positive whole number of
-        nanoseconds, a `save_at` that is no whole number of femtoseconds, an option that the flow
-        sets itself, a plusarg that is none, and a setting that only refines another one that is
-        not set."""
+        nanoseconds, an option that the flow sets itself, a plusarg that is none, and a setting
+        that only refines another one that is not set. The base class checks `save_at`."""
         super().check_settings_supported(settings)
         assert isinstance(settings, cls.Settings)
         if settings.stop_time is not None and _whole_nanoseconds(settings.stop_time) is None:
@@ -476,11 +476,6 @@ class Xezim(SimFlow):
                 f"`stop_time` is {settings.stop_time}, and xezim stops a run only at a positive "
                 "whole number of nanoseconds"
             )
-        if settings.save_at is not None:
-            try:
-                whole_femtoseconds(settings.save_at)
-            except ValueError as error:
-                raise FlowSettingsException(f"`save_at`: {error}") from error
         for setting in ("xezim_flags", "plusargs"):
             for flag in getattr(settings, setting):
                 if setting == "plusargs" and not flag.startswith("+"):
