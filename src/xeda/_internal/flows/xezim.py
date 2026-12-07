@@ -729,9 +729,7 @@ class Xezim(SimFlow):
             ]
             if unknown:
                 names = ", ".join(f"'{name}'" for name in unknown)
-                self.reject(
-                    f"xezim does not know the option {names} and ignored it: fix `xezim_flags`"
-                )
+                self.reject(f"xezim ignored {names}, which it does not know: fix `xezim_flags`")
                 return False
         if passed and self.settings.save_at is not None and "checkpoint" not in self.artifacts:
             self.reject(
