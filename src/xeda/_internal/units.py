@@ -43,7 +43,7 @@ def is_pint_quantity(value: Any) -> bool:
 
 
 @functools.cache
-def _unit_registry() -> UnitRegistry:
+def _unit_registry() -> "UnitRegistry":
     """Return the shared case-sensitive pint registry, built lazily on first use.
 
     Units are case-sensitive, as in SI: "MHz" is megahertz, "mHz" millihertz, "nS" nanosiemens.
