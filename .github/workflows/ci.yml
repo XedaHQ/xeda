@@ -89,14 +89,14 @@ jobs:
           "$BSC_DIR/bin/bsc" -v
       # xezim has no prebuilt binary, crates.io package or Homebrew formula, so it is built from
       # its pinned release tag (no `v` prefix) and the binary is cached by pin and runner OS. It
-      # needs Rust 1.92 or newer; the toolchain on the runner is not pinned by the image, so a
+      # needs Rust 1.100 or newer; the toolchain on the runner is not pinned by the image, so a
       # cache miss first updates it to the current stable release (minimal profile). A cache hit
       # skips both the toolchain and the build (about six minutes). Upstream commits no Cargo.lock,
       # so the pin fixes the sources of xezim and xezim-core, not the versions of their crates.
       - name: Pin xezim
         if: matrix.python-version == env.FULL_PYTHON
         env:
-          XEZIM_VERSION: "0.11.4"
+          XEZIM_VERSION: "0.11.7"
         run: echo "XEZIM_VERSION=${XEZIM_VERSION}" >> "$GITHUB_ENV"
       - name: Cache xezim
         if: matrix.python-version == env.FULL_PYTHON
