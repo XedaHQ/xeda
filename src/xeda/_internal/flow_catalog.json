@@ -12540,6 +12540,21 @@
         "assignable": true,
         "help": "Write the waveform as an FST file: a name in the run directory, or a location it is delivered to ($PWD/..., $DESIGN_ROOT/..., $DESIGN_DIR/... or an absolute path). `true` writes `dump.fst`; a name without an extension gets `.fst`. The testbench needs no `$dumpvars`."
       },
+      "fst_scope": {
+        "children": false,
+        "assignable": true,
+        "help": "Limit the FST dump to the signals below these hierarchical names, such as `tb.dut` (`--fst-scope`). A name matches itself and everything below it. Needs `fst`."
+      },
+      "wave_suppress": {
+        "children": false,
+        "assignable": true,
+        "help": "Leave signals out of the VCD and FST dumps (`--wave-suppress`). A bare name, such as `alu`, is a module definition: every instance of it, at any depth, is left out. A dotted name, such as `tb.dut.alu`, is a hierarchical path: the subtree below it is left out. Needs `fst` or `vcd`."
+      },
+      "plusargs": {
+        "children": false,
+        "assignable": true,
+        "help": "Arguments for the simulation that `$test$plusargs` and `$value$plusargs` read, such as `+DEPTH=3`. Each is `+NAME` or `+NAME=VALUE`. `random_seed` sets `+seed`."
+      },
       "random_seed": {
         "children": false,
         "assignable": true,
@@ -12593,10 +12608,20 @@
         "assignable": true,
         "help": "Stop reporting X warnings after this many; 0 sets no limit (`--x-warn-limit`). None keeps the default of xezim. Needs `x_warn`."
       },
+      "save_at": {
+        "children": false,
+        "assignable": true,
+        "help": "Save a checkpoint at the end of the last time slot at or before this simulated time (`--save-at`), and go on. It is a whole number of femtoseconds. The run fails if it ends before it saves. The artifact `checkpoint` is the file. A checkpoint is valid only for the same design and the same xezim build. Use it with `restore` in a later run."
+      },
+      "restore": {
+        "children": false,
+        "assignable": true,
+        "help": "Checkpoint to start from (`--restore`), a file that a run with `save_at` or a `$save` call wrote. A relative path is relative to the design root. The checkpoint must come from the same design and the same xezim build. An edit of the file makes the run stale."
+      },
       "xezim_flags": {
         "children": false,
         "assignable": true,
-        "help": "Extra arguments for `xezim`, placed before the source files. A file that an argument names is no input of the run."
+        "help": "Extra arguments for `xezim`, placed before the source files. A file that an argument names is no input of the run. xezim ignores an option that it does not know, with a warning, and Xeda fails the run on that warning."
       }
     },
     "default_producers": [
