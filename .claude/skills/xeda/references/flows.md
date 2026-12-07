@@ -123,7 +123,7 @@ Artifacts: `log`, `waveform`, `saif`
 
 *supports cocotb testbenches | can follow: `bsc`*
 
-Simulate a Verilog or SystemVerilog design with xezim, a 4-state event-driven simulator. One process compiles and simulates. The flow supports cocotb testbenches, UVM, SDF timing annotation, code coverage and VCD and FST waveforms. A run passes on the native end line of this run and its diagnostics. A `$stop` fails the run, as on other simulators. A testbench that ends a run must use `$finish`, and one that reports a failure must use `$error` or `$fatal`, or a UVM error or fatal report. xezim compiles the C and C++ sources of the design for DPI, in a cache inside the run directory. Needs xezim 0.11.7 or newer. Verified with xezim 0.11.7.
+Simulate a Verilog or SystemVerilog design with xezim, a 4-state event-driven simulator. One process compiles and simulates. The flow supports cocotb testbenches, UVM, SDF timing annotation, code coverage and VCD and FST waveforms. A run passes on the native end line of this run and its diagnostics. A `$stop` fails the run, as on other simulators. A testbench that ends a run must use `$finish`, and one that reports a failure must use `$error` or `$fatal`, or a UVM error or fatal report. xezim compiles the C and C++ sources of the design for DPI, with the directories of its C headers on the include path, in a cache inside the run directory. Needs xezim 0.11.7 or newer. Verified with xezim 0.11.7.
 
 20 flow-specific settings (plus the common ones): `xeda list-settings xezim --json`
 

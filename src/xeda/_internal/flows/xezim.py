@@ -23,7 +23,7 @@ from ..flow.sim import (
 from ..flow.sim_evidence import read_sim_log
 from ..tool import Tool
 from ..units import Time, count
-from ..utils import LOCATION_FORMS, NonZeroExitCode
+from ..utils import LOCATION_FORMS, NonZeroExitCode, unique
 
 log = logging.getLogger(__name__)
 
@@ -305,8 +305,8 @@ class Xezim(SimFlow):
     this run and its diagnostics. A `$stop` fails the run, as on other simulators. A testbench
     that ends a run must use `$finish`, and one that reports a failure must use `$error` or
     `$fatal`, or a UVM error or fatal report. xezim compiles the C and C++ sources of the design
-    for DPI, in a cache inside the run directory. Needs xezim 0.11.7 or newer. Verified with
-    xezim 0.11.7.
+    for DPI, with the directories of its C headers on the include path, in a cache inside the run
+    directory. Needs xezim 0.11.7 or newer. Verified with xezim 0.11.7.
     """
 
     experimental = True
@@ -325,6 +325,7 @@ class Xezim(SimFlow):
             SourceType.SVHeader,
             SourceType.C,
             SourceType.Cpp,
+            SourceType.CHeader,
         }
     )
 
@@ -509,6 +510,12 @@ class Xezim(SimFlow):
         parse, a C or C++ source that xezim would not compile, and a cocotb testbench that asks for a VCD file, which only the `$dumpfile` of an
         HDL testbench can name."""
         super().check_design_supported(design, settings)
+        for src in design._sources_of_type(SourceType.CHeader, rtl=True, tb=True):
+            if any(character.isspace() for character in str(src.path.parent)):
+                raise FlowSettingsException(
+                    f"the directory of the C header {src.path} has a space: xezim splits the "
+                    "`-CFLAGS` that carry it at spaces, so move the header"
+                )
         for src in design._sources_of_type("*", rtl=True, tb=True):
             suffix = (src.file or src.path).suffix
             if src.type in (SourceType.C, SourceType.Cpp) and suffix not in FOREIGN_SUFFIXES:
@@ -612,6 +619,15 @@ class Xezim(SimFlow):
             for src in self.sources_read(tb=True)
             if src.type in (SourceType.Verilog, SourceType.SystemVerilog, *FOREIGN_TYPES)
         ]
+        # `-CFLAGS` values add up, and xezim splits each at white space.
+        for directory in unique(
+            [
+                src.path.parent
+                for src in self.sources_read(tb=True)
+                if src.type is SourceType.CHeader
+            ]
+        ):
+            args += ["-CFLAGS", f"-I{directory}"]
         try:
             self.xezim.run(
                 *args,

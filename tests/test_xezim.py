@@ -1209,3 +1209,54 @@ def test_an_option_that_xezim_does_not_know_fails(tmp_path: Path) -> None:
     flow = _simulate(tmp_path, "module tb; initial $finish; endmodule\n", xezim_flags=["--bogus"])
     assert not flow.succeeded
     assert "'--bogus'" in flow.results["error"]["message"]
+
+
+def _header_design(root: Path, value: int) -> Design:
+    """A design whose C source includes a header from another directory."""
+    (root / "inc").mkdir(parents=True, exist_ok=True)
+    (root / "src").mkdir(exist_ok=True)
+    (root / "tb.sv").write_text(TIMESCALE + HEADER_TESTBENCH)
+    (root / "inc" / "value.h").write_text(f"#define VALUE {value}\n")
+    (root / "src" / "add.c").write_text(
+        '#include "value.h"\nint add_value(int x) { return x + VALUE; }\n'
+    )
+    return Design(
+        name="d",
+        root=root,
+        rtl={"sources": [], "top": None},
+        tb={"sources": ["tb.sv", "src/add.c", "inc/value.h"], "top": "tb"},
+    )
+
+
+HEADER_TESTBENCH = (
+    'module tb; import "DPI-C" function int add_value(int x);\n'
+    '  initial begin $display("r=%0d", add_value(40)); $finish; end\n'
+    "endmodule\n"
+)
+
+
+@pytest.mark.real_tool
+def test_an_edited_c_header_makes_the_run_stale(tmp_path: Path) -> None:
+    """The header lies in another directory than the C source: its directory is an include path."""
+    root = tmp_path / "design"
+    root.mkdir()
+    first = _simulate(tmp_path, HEADER_TESTBENCH, design=_header_design(root, 2))
+    assert first.succeeded
+    assert "r=42" in (first.run_path / "sim.log").read_text()
+    second = _simulate(tmp_path, HEADER_TESTBENCH, design=_header_design(root, 5))
+    assert "r=45" in (second.run_path / "sim.log").read_text()
+
+
+def test_the_directory_of_a_c_header_is_an_include_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_fake_tools(monkeypatch)
+    root = tmp_path / "design"
+    root.mkdir()
+    (root / "tb.sv").write_text("module tb; endmodule\n")
+    design = _header_design(root, 1)
+    flow = DefaultRunner(tmp_path / "runs", display_results=False).run_flow(Xezim, design, {})
+    assert flow is not None and flow.succeeded
+    command = json.loads((flow.run_path / "fake_xezim.invocations").read_text().splitlines()[-1])
+    assert command[command.index("-CFLAGS") + 1] == f"-I{root / 'inc'}"
+    assert str(root / "inc" / "value.h") not in command
