@@ -16,7 +16,6 @@ from ..flow.metrics import COCOTB_METRICS, ArtifactSpec, MetricSpec
 from ..flow.sim import (
     SimEvent,
     SimEvidence,
-    record_failure,
     time_in_fs,
     whole_femtoseconds,
 )
@@ -507,8 +506,8 @@ class Xezim(SimFlow):
     @classmethod
     def check_design_supported(cls, design: Design, settings: Flow.Settings | None = None) -> None:
         """Refuse a design that xezim cannot run: one with a Verilog standard that xezim does not
-        parse, a C or C++ source that xezim would not compile, and a cocotb testbench that asks for a VCD file, which only the `$dumpfile` of an
-        HDL testbench can name."""
+        parse, a C or C++ source that xezim would not compile, and a cocotb testbench that asks
+        for a VCD file, which only the `$dumpfile` of an HDL testbench can name."""
         super().check_design_supported(design, settings)
         for src in design._sources_of_type(SourceType.CHeader, rtl=True, tb=True):
             if any(character.isspace() for character in str(src.path.parent)):
@@ -712,15 +711,14 @@ class Xezim(SimFlow):
         return True
 
     def check_results(self) -> bool:
-        """Judge the run. Fail a run that was to save a checkpoint and saved none, and reject a
-        run that was to annotate delays and annotated none."""
+        """Judge the run, and reject a run that was to save a checkpoint and saved none, or was
+        to annotate delays and annotated none."""
         assert isinstance(self.settings, self.Settings)
         passed = super().check_results()
         if passed and self.settings.save_at is not None and "checkpoint" not in self.artifacts:
-            record_failure(
-                self,
+            self.reject(
                 f"`save_at` is {self.settings.save_at}, and xezim saved no checkpoint: the run "
-                "ended earlier. Set a time before the run ends.",
+                "ended earlier. Set a time before the run ends."
             )
             return False
         if passed and self.settings.sdf_file:
