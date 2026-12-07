@@ -78,7 +78,9 @@ REVIEWED_CHDIRS: dict[tuple[str, str], str] = {
 REVIEWED_CWD_READS: dict[tuple[str, str], str] = {
     ("agent_skill.py", "default_skill_dir"): "a command's default target directory",
     ("cli.py", "_load_design"): "the directory that an error message names",
+    ("cli.py", "_selected_project"): "looking upward for a non-blocking parent-project hint",
     ("cli.py", "run"): "the default run root of a command",
+    ("project_cli.py", "add_project_commands.validate"): "resolving paths relative to the caller",
     ("design.py", "design_relative_root"): "a design file or resource given outside a design load",
     (
         "flow_runner/default_runner.py",

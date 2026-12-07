@@ -29,6 +29,7 @@ from .flow_catalog import flow_names
 from .cli_types import config_options as _config_options
 from .cli_types import refuse_both_config_options as _refuse_both_config_options
 from .pdk_cli import add_pdk_commands
+from .project_cli import add_project_commands
 from .tools_cli import add_tools_commands
 from .remote.commands import add_remote_commands
 from . import code_epoch
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
     from .workspace import Workspace as Workspace
     from .xedaproject import (
         PROJECT_FILE_NAMES as PROJECT_FILE_NAMES,
+        parent_project_hint as parent_project_hint,
         resolve_project_file as resolve_project_file,
     )
     from xeda.errors import (
@@ -160,6 +162,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "local_settings": (".local_settings", "local_settings"),
     "Project": (".project", "Project"),
     "PROJECT_FILE_NAMES": (".xedaproject", "PROJECT_FILE_NAMES"),
+    "parent_project_hint": (".xedaproject", "parent_project_hint"),
     "resolve_project_file": (".xedaproject", "resolve_project_file"),
     "add_file_logger": (".flow_runner", "add_file_logger"),
     "get_flow_class": (".flow_runner", "get_flow_class"),
@@ -705,6 +708,7 @@ def remote_group():
 
 
 add_remote_commands(remote_group, XedaCommand, CONTEXT_SETTINGS)
+add_project_commands(cli, XedaCommand, CONTEXT_SETTINGS)
 
 
 @cli.command(
@@ -882,7 +886,13 @@ def _selected_project(xedaproject: Any, design: Any) -> Project | None:
     design file that the project lists is refused, and so is a name that is no file but is the
     name of a design of the project: select a project design with `--design-name`, so that one
     design never has two identities."""
-    _bind("DesignFileParseError", "Project", "ProjectError", "resolve_project_file")
+    _bind(
+        "DesignFileParseError",
+        "Project",
+        "ProjectError",
+        "parent_project_hint",
+        "resolve_project_file",
+    )
     path = resolve_project_file(xedaproject)
     project = None if path is None else Project.load(path)
     if design is not None and project is not None:
@@ -898,6 +908,10 @@ def _selected_project(xedaproject: Any, design: Any) -> Project | None:
             )
     if design is not None and not Path(design).exists():
         raise DesignFileParseError(design, "no such file", missing=True)
+    if project is None and design is not None and not xedaproject:
+        hint = parent_project_hint(design, start_dir=Path.cwd())
+        if hint is not None:
+            log.info("%s", hint)
     return project
 
 
