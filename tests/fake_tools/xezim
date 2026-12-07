@@ -30,7 +30,7 @@ from pathlib import Path
 
 words = sys.argv[1:]
 if words == ["-V"]:
-    print("xezim version 0.11.7\ngit 0000000 (2026-10-31T00:00:00-07:00)\ntag 0.11.7")
+    print("xezim version 0.11.7\ngit 0000000 (2026-12-06T23:40:03-08:00)\ntag 0.11.7")
     sys.exit(0)
 with Path("fake_xezim.invocations").open("a") as stream:
     stream.write(json.dumps(words) + "\n")

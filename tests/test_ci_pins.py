@@ -87,6 +87,12 @@ jobs:
           version: "3.11"
 """
 
+OLD_XEZIM_REV = "ab" * 20
+CI_TEXT_WITH_REV = CI_TEXT.replace(
+    f'          XEZIM_VERSION: "{OLD_XEZIM}"\n',
+    f'          XEZIM_VERSION: "{OLD_XEZIM}"\n          XEZIM_REV: "{OLD_XEZIM_REV}"\n',
+)
+
 TOOLS_TEXT = """\
 {
   "oss-cad-suite": "2026-09-15"
@@ -2081,3 +2087,57 @@ def test_a_skip_that_the_probe_allowed_does_not_fail_the_job_and_another_does(tm
     other = ("test_b", "set XEDA_TESTS_OPENROAD=1")
     result = skip_check(tmp_path, junit(tcl, other), allowed)
     assert result.returncode != 0 and "test_b" in result.stderr and "test_tcl" not in result.stderr
+
+
+# ----------------------------------------------------------- the commit of main for xezim
+
+
+def test_the_xezim_commit_is_optional_and_read_when_present():
+    assert CI_TEXT_WITH_REV != CI_TEXT
+    assert pins.read_xezim_rev(CI_TEXT) is None
+    assert pins.read_xezim_rev(CI_TEXT_WITH_REV) == OLD_XEZIM_REV
+    assert pins.read_xezim(CI_TEXT_WITH_REV) == OLD_XEZIM
+
+
+@pytest.mark.parametrize(
+    "rev",
+    ["", "latest", "AB" * 20, "ab" * 19, "ab" * 21, "v" + "a" * 39],
+)
+def test_a_malformed_xezim_commit_is_refused(rev):
+    text = CI_TEXT_WITH_REV.replace(OLD_XEZIM_REV, rev)
+    with pytest.raises(pins.PinError, match="XEZIM_REV"):
+        pins.read_xezim_rev(text)
+    with pytest.raises(pins.PinError, match="XEZIM_REV"):
+        pins.write_xezim(text, NEW_XEZIM)
+
+
+def test_the_xezim_commit_is_allowed_at_most_once():
+    twice = CI_TEXT_WITH_REV.replace(
+        f'          XEZIM_REV: "{OLD_XEZIM_REV}"\n',
+        f'          XEZIM_REV: "{OLD_XEZIM_REV}"\n          XEZIM_REV: "{OLD_XEZIM_REV}"\n',
+    )
+    with pytest.raises(pins.PinError, match="XEZIM_REV"):
+        pins.read_xezim_rev(twice)
+
+
+def test_a_newer_xezim_release_replaces_the_version_and_removes_the_commit():
+    upstream = current_upstream()
+    update = pins.find_update(pin("xezim"), CI_TEXT_WITH_REV, upstream.fetch, upstream.digest)
+    assert update is None  # the newest release is the pinned one: rev or not, nothing changes
+    newer = Upstream([], [], OLD_COMMIT, xezim_releases=[xezim_release(NEW_XEZIM)])
+    update = pins.find_update(pin("xezim"), CI_TEXT_WITH_REV, newer.fetch, newer.digest)
+    assert update is not None and update.new == NEW_XEZIM
+    rewritten = pins.apply_update(CI_TEXT_WITH_REV, update)
+    assert rewritten == pins.write_xezim(CI_TEXT, NEW_XEZIM)
+    assert "XEZIM_REV:" not in rewritten and pins.read_xezim_rev(rewritten) is None
+    assert pins.read_xezim(rewritten) == NEW_XEZIM
+
+
+def test_the_workflow_of_the_repository_has_a_valid_xezim_pin():
+    text = (ROOT / pins.CI).read_text(encoding="utf-8")
+    assert pins.XEZIM_TAG.fullmatch(pins.read_xezim(text))
+    rev = pins.read_xezim_rev(text)
+    assert rev is None or pins.COMMIT.fullmatch(rev)
+    # the pin step exports both values, and the install step builds the commit when it is set
+    assert 'echo "XEZIM_REV=${XEZIM_REV}" >> "$GITHUB_ENV"' in text
+    assert '--rev "${XEZIM_REV}"' in text and '--tag "${XEZIM_VERSION}"' in text

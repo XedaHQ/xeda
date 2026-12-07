@@ -88,7 +88,10 @@ jobs:
           echo "$BSC_DIR/bin" >> "$GITHUB_PATH"
           "$BSC_DIR/bin/bsc" -v
       # xezim has no prebuilt binary, crates.io package or Homebrew formula, so it is built from
-      # its pinned release tag (no `v` prefix) and the binary is cached by pin and runner OS. It
+      # source and the binary is cached by pin and runner OS. The pin is a release tag (no `v`
+      # prefix) or, when `XEZIM_REV` is set, a commit of main. Until a release after 0.11.7, CI
+      # builds a commit of main, because the `$stop` fix is in no release; the weekly bump returns
+      # to a tag at the next release. It
       # needs Rust 1.100 or newer; the toolchain on the runner is not pinned by the image, so a
       # cache miss first updates it to the current stable release (minimal profile). Its build
       # script runs `clang` and `llvm-ar` (the defaults of its own `.cargo/config.toml`, which
@@ -100,14 +103,17 @@ jobs:
         if: matrix.python-version == env.FULL_PYTHON
         env:
           XEZIM_VERSION: "0.11.7"
-        run: echo "XEZIM_VERSION=${XEZIM_VERSION}" >> "$GITHUB_ENV"
+          XEZIM_REV: "ff1c120a7e410dc364b1bd9994a408f05398f531"
+        run: |
+          echo "XEZIM_VERSION=${XEZIM_VERSION}" >> "$GITHUB_ENV"
+          echo "XEZIM_REV=${XEZIM_REV}" >> "$GITHUB_ENV"
       - name: Cache xezim
         if: matrix.python-version == env.FULL_PYTHON
         id: xezim-cache
         uses: actions/cache@v6
         with:
           path: ~/xezim
-          key: xezim-${{ env.XEZIM_VERSION }}-${{ runner.os }}
+          key: xezim-${{ env.XEZIM_VERSION }}-${{ env.XEZIM_REV }}-${{ runner.os }}
       - name: Install xezim
         if: matrix.python-version == env.FULL_PYTHON
         run: |
@@ -115,9 +121,14 @@ jobs:
             rustup toolchain install stable --profile minimal
             rustup default stable
             sudo apt-get install -y --no-install-recommends clang llvm
+            if [ -n "${XEZIM_REV}" ]; then
+              source_ref=(--rev "${XEZIM_REV}")
+            else
+              source_ref=(--tag "${XEZIM_VERSION}")
+            fi
             CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib \
               cargo install --git https://github.com/aionhw/xezim \
-                --tag "${XEZIM_VERSION}" --bin xezim --root "$HOME/xezim"
+                "${source_ref[@]}" --bin xezim --root "$HOME/xezim"
           fi
           echo "$HOME/xezim/bin" >> "$GITHUB_PATH"
           "$HOME/xezim/bin/xezim" -V

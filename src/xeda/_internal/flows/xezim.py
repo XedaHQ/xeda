@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from datetime import datetime
 from functools import cached_property
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
@@ -20,7 +21,7 @@ from ..flow.sim import (
     whole_femtoseconds,
 )
 from ..flow.sim_evidence import read_sim_log
-from ..tool import Tool
+from ..tool import Tool, ToolException
 from ..units import Time, count
 from ..utils import LOCATION_FORMS, NonZeroExitCode, unique
 
@@ -304,6 +305,39 @@ class XezimTool(Tool):
         "would pass."
     )
 
+    #: The first release with the `$stop` fix is a later one than 0.11.7. The 0.11.7 tag was cut
+    #: before the fix, so a build of 0.11.7 also needs the date of a commit that has it.
+    STOP_FIX_RELEASE: ClassVar[Tuple[str, ...]] = ("0", "11", "7")
+    STOP_FIX_COMMIT: ClassVar[str] = "6b5a603d"
+    STOP_FIX_DATE: ClassVar[datetime] = datetime.fromisoformat("2026-12-04T23:12:32-08:00")
+    #: The second line of `xezim -V`: `git <hash> (<committer date, ISO 8601>)`. The date is
+    #: `unknown` for a build without Git.
+    _GIT_LINE: ClassVar[re.Pattern[str]] = re.compile(
+        r"^git\s+(?P<hash>\S+)\s+\((?P<date>[^)]*)\)\s*$", re.MULTILINE
+    )
+
+    def require_minimum_version(self) -> None:
+        """Also refuse a build of 0.11.7 from a commit that is older than the `$stop` fix. A
+        date that is missing, `unknown` or not readable is not compared."""
+        super().require_minimum_version()
+        if self.version != self.STOP_FIX_RELEASE:
+            return
+        found = self._GIT_LINE.search(self.version_output or "")
+        if found is None:
+            return
+        try:
+            built = datetime.fromisoformat(found["date"].strip())
+        except ValueError:
+            return
+        if built.tzinfo is None or built >= self.STOP_FIX_DATE:
+            return
+        raise ToolException(
+            f"Minimum version not met: xezim {self.version_str} was built from commit "
+            f"{found['hash']} ({found['date']}). Xeda needs a build of xezim main from commit "
+            f"{self.STOP_FIX_COMMIT} ({self.STOP_FIX_DATE.date()}) or later, or a release after "
+            f"0.11.7. {self.minimum_version_reason}"
+        )
+
 
 class Xezim(SimFlow):
     """Simulate a Verilog or SystemVerilog design with xezim, a 4-state event-driven simulator.
@@ -314,7 +348,8 @@ class Xezim(SimFlow):
     that ends a run must use `$finish`, and one that reports a failure must use `$error` or
     `$fatal`, or a UVM error or fatal report. xezim compiles the C and C++ sources of the design
     for DPI, with the directories of its C headers on the include path, in a cache inside the run
-    directory. Needs xezim 0.11.7 or newer. Verified with xezim 0.11.7.
+    directory. Needs xezim 0.11.7 built from main at commit 6b5a603d (2026-12-04) or later, or a later
+    release. The 0.11.7 release tag is refused. Verified with xezim 0.11.7 (main, ff1c120a).
     """
 
     experimental = True

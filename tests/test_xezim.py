@@ -19,6 +19,7 @@ from xeda._internal.flow.sim_evidence import SimEvent
 from xeda._internal.flow_runner import DefaultRunner, get_flow_class
 from xeda._internal.flows import Xezim
 from xeda._internal.flows.xezim import XezimTool, parse_xezim_log
+from xeda._internal.tool import ToolException
 from xeda._internal.units import Time
 
 from .tool_utils import HANG_GUARD, require_cocotb, require_xezim, use_fake_tools
@@ -1346,3 +1347,35 @@ def test_the_directory_of_a_c_header_is_an_include_directory(
     command = json.loads((flow.run_path / "fake_xezim.invocations").read_text().splitlines()[-1])
     assert command[command.index("-CFLAGS") + 1] == f"-I{root / 'inc'}"
     assert str(root / "inc" / "value.h") not in command
+
+
+def _tool(monkeypatch: pytest.MonkeyPatch, version: str, git_line: str) -> XezimTool:
+    """Build the tool, which checks its version, from a `-V` output with this Git line."""
+    output = f"xezim version {version}\n{git_line}\ntag {version}\n"
+    monkeypatch.setattr(XezimTool, "version_output", output)
+    return XezimTool()
+
+
+def test_a_build_of_the_release_tag_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ToolException) as raised:
+        _tool(monkeypatch, "0.11.7", "git 76251c09 (2026-11-21T16:15:20-08:00)")
+    message = str(raised.value)
+    assert "76251c09" in message and "2026-11-21T16:15:20-08:00" in message
+    assert "6b5a603d" in message and "release after 0.11.7" in message
+    assert "$stop" in message
+
+
+@pytest.mark.parametrize(
+    ("version", "git_line"),
+    [
+        ("0.11.7", "git ff1c120a (2026-12-06T23:40:03-08:00)"),
+        ("0.11.7", "git 6b5a603d (2026-12-05T07:12:32+00:00)"),  # the same instant, in UTC
+        ("0.11.7", "git unknown (unknown)"),
+        ("0.11.7", "git abc (not a date)"),
+        ("0.11.8", "git 76251c09 (2026-11-21T16:15:20-08:00)"),
+    ],
+)
+def test_a_build_with_the_fix_or_without_a_date_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, version: str, git_line: str
+) -> None:
+    _tool(monkeypatch, version, git_line)
