@@ -551,6 +551,7 @@ def test_only_reviewed_code_starts_a_process_other_than_through_run_process():
             ):
                 found.add(str(path.relative_to(root)))
     assert sorted(found) == [
+        "lint/adapters.py",  # fast CLI-only lint invocation; stays out of flow_runner/proc_utils
         "proc_utils.py",  # also `docker image inspect` (`image_id`), a quick query with no log
         "remote/agent.py",  # runs on the host
         "remote/client.py",
