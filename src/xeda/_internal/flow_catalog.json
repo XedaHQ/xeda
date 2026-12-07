@@ -12616,12 +12616,12 @@
       "restore": {
         "children": false,
         "assignable": true,
-        "help": "Checkpoint to start from (`--restore`), a file that a run with `save_at` or a `$save` call wrote. A relative path is relative to the design root. The checkpoint must come from the same design and the same xezim build. An edit of the file makes the run stale."
+        "help": "Checkpoint to start from (`--restore`), a file that a run with `save_at` or a `$save` call wrote. A relative path is relative to the design root. The checkpoint must lie outside the run directory of the flow, which Xeda empties and rewrites: copy it next to the design first. It must come from the same design and the same xezim build. An edit of the file makes the run stale."
       },
       "xezim_flags": {
         "children": false,
         "assignable": true,
-        "help": "Extra arguments for `xezim`, placed before the source files. A file that an argument names is no input of the run. xezim ignores an option that it does not know, with a warning, and Xeda fails the run on that warning."
+        "help": "Extra arguments for `xezim`, placed before the source files. A file that an argument names is no input of the run. xezim ignores an option that it does not know, with a warning, and Xeda rejects the run on that warning, whatever `fail_severity` is."
       }
     },
     "default_producers": [

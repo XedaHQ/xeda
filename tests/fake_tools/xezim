@@ -10,7 +10,7 @@ variable `XEDA_FAKE_XEZIM_STATE` picks what a run reports (default `finish`):
 - `error`, `warning`, `fatal`: a diagnostic with its `Time:` line, then a finish. `fatal` exits 1.
 - `tool_fatal`: the `[xezim][fatal]` line, then a finish, exit 1.
 - `interrupted`: the `[xezim] interrupted` line, then a finish with exit 130.
-- `unknown_flag`: the warning about an option that xezim does not know.
+- `unknown_flag`: the warning about an argument `--bogus...` that xezim does not know.
 - `save_error`: the error line of a checkpoint that cannot be saved, exit 0.
 - `capped`: the hang report of `--max-time`.
 - `silent`: no output at all.
@@ -56,7 +56,10 @@ if "--sdf" in words:
         else "[SDF] annotated 4 signals with delays"
     )
 if state == "unknown_flag":
-    print("Warning: unknown flag '--bogus' (ignored)")
+    # xezim ignores an option that it does not know, and says so. `--bogus` is the one it lacks.
+    for word in words:
+        if word.startswith("--bogus"):
+            print(f"Warning: unknown flag '{word}' (ignored)")
 if "--restore" in words:
     print(f"[xezim] restored from {words[words.index('--restore') + 1]}")
 if "--save-at" in words:

@@ -9,7 +9,7 @@ from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Tupl
 
 from ..cocotb import cocotb_toplevel
 from ..dataclass import Field, waveform
-from ..design import Design, SourceType, language_of
+from ..design import Design, Source, SourceType, language_of
 from ..flow import Flow, FlowSettingsException, SimFlow, describe_artifacts
 from ..flow.flow import describe_results
 from ..flow.metrics import COCOTB_METRICS, ArtifactSpec, MetricSpec
@@ -54,7 +54,8 @@ _TOOL_ERROR = re.compile(
     r"|Error: (cannot (?:save|restart from) '.*))"
 )
 _TOOL_FATAL = re.compile(r".*?\[xezim\]\[fatal\] (.*)")
-# xezim goes on after an option that it does not know, so this line is the only trace of it.
+# xezim goes on after an option that it does not know, so this line is the only trace of it. It is
+# a usage error: `Xezim.check_results` rejects the run, whatever `fail_severity` says.
 _UNKNOWN_FLAG = re.compile(r".*?Warning: unknown flag '(.*)' \(ignored\)")
 # The default phase timeout of the UVM library gives the excluded warning on every UVM run.
 _TOOL_WARNING = re.compile(
@@ -152,6 +153,17 @@ STANDARD_FLAGS: Dict[str, str] = {
 }
 
 
+def _check_foreign_suffix(src: Source) -> None:
+    """Refuse a C or C++ source whose extension xezim does not compile."""
+    suffix = (src.file or src.path).suffix
+    if src.type in (SourceType.C, SourceType.Cpp) and suffix not in FOREIGN_SUFFIXES:
+        raise FlowSettingsException(
+            f"xezim compiles a C or C++ source only with one of the extensions "
+            f"{', '.join(FOREIGN_SUFFIXES)}, and {src.path} has {suffix or 'none'}: "
+            "rename the file"
+        )
+
+
 def _value_text(value: Any) -> str:
     """Return a parameter or macro value as xezim reads it: a boolean is 1 or 0."""
     return str(int(value)) if isinstance(value, bool) else str(value)
@@ -194,10 +206,6 @@ def _event(lines: List[str], index: int, simulating: bool) -> Optional[SimEvent]
     tool_fatal = _TOOL_FATAL.fullmatch(line)
     if tool_fatal is not None:
         return SimEvent(kind="fatal", message=tool_fatal[1])
-    unknown_flag = _UNKNOWN_FLAG.fullmatch(line)
-    if unknown_flag is not None:
-        message = f"xezim ignored the option '{unknown_flag[1]}', which it does not know"
-        return SimEvent(kind="error", message=message)
     uvm_report = _UVM_REPORT.fullmatch(line)
     if uvm_report is not None:
         return SimEvent(kind=_EVENT_KINDS[uvm_report[1]], message=uvm_report[2])
@@ -230,9 +238,10 @@ def parse_xezim_log(flow: Flow, path: Union[str, Path] = SIM_LOG) -> Optional[Si
 
     Errors do not change the exit status, so these lines are the only record of them: `** Error`
     (`$error`, assertions, `illegal_bins` and timing violations), `[xezim][error]`, a `let` error,
-    the `Error: cannot save` and `Error: cannot restart from` lines of a checkpoint, the
-    `Warning: unknown flag` line (an option that xezim ignored) and a `UVM_ERROR` report. A
-    `UVM_FATAL` report also exits with status 0. `[xezim][fatal]` is a fatal event. A line of a
+    the `Error: cannot save` and `Error: cannot restart from` lines of a checkpoint (error events
+    like the others, so `fail_severity` applies to them) and a `UVM_ERROR` report. A
+    `UVM_FATAL` report also exits with status 0. The `Warning: unknown flag` line (an option that
+    xezim ignored) is no event: `Xezim.check_results` rejects the run for it. `[xezim][fatal]` is a fatal event. A line of a
     testbench that spells one of these counts too: a false failure is the safe side. A plain
     `Error:` does not count, since testbenches print it in their own reports."""
     text = read_sim_log(flow, path)
@@ -450,14 +459,16 @@ class Xezim(SimFlow):
             None,
             description="Checkpoint to start from (`--restore`), a file that a run with "
             "`save_at` or a `$save` call wrote. A relative path is relative to the design "
-            "root. The checkpoint must come from the same design and the same xezim build. An "
-            "edit of the file makes the run stale.",
+            "root. The checkpoint must lie outside the run directory of the flow, which Xeda "
+            "empties and rewrites: copy it next to the design first. It must come from the same "
+            "design and the same xezim build. An edit of the file makes the run stale.",
         )
         xezim_flags: List[str] = Field(
             [],
             description="Extra arguments for `xezim`, placed before the source files. A file "
             "that an argument names is no input of the run. xezim ignores an option that it does "
-            "not know, with a warning, and Xeda fails the run on that warning.",
+            "not know, with a warning, and Xeda rejects the run on that warning, whatever "
+            "`fail_severity` is.",
         )
 
     @cached_property
@@ -511,13 +522,10 @@ class Xezim(SimFlow):
                     "`-CFLAGS` that carry it at spaces, so move the header"
                 )
         for src in design._sources_of_type("*", rtl=True, tb=True):
-            suffix = (src.file or src.path).suffix
-            if src.type in (SourceType.C, SourceType.Cpp) and suffix not in FOREIGN_SUFFIXES:
-                raise FlowSettingsException(
-                    f"xezim compiles a C or C++ source only with one of the extensions "
-                    f"{', '.join(FOREIGN_SUFFIXES)}, and {src.path} has {suffix or 'none'}: "
-                    "rename the file"
-                )
+            # A declaration of a generator (a pattern) names no file yet: `run` checks the file.
+            if src.generated and src.file is None:
+                continue
+            _check_foreign_suffix(src)
         standard = language_of(design).verilog.standard
         if standard is not None and standard not in STANDARD_FLAGS:
             raise FlowSettingsException(
@@ -613,6 +621,8 @@ class Xezim(SimFlow):
             for src in self.sources_read(tb=True)
             if src.type in (SourceType.Verilog, SourceType.SystemVerilog, *FOREIGN_TYPES)
         ]
+        for src in sources:  # a generated source has its file only now
+            _check_foreign_suffix(src)
         # `-CFLAGS` values add up, and xezim splits each at white space.
         for directory in unique(
             [
@@ -707,9 +717,22 @@ class Xezim(SimFlow):
 
     def check_results(self) -> bool:
         """Judge the run, and reject a run that was to save a checkpoint and saved none, or was
-        to annotate delays and annotated none."""
+        to annotate delays and annotated none, or that xezim ignored an option of `xezim_flags`."""
         assert isinstance(self.settings, self.Settings)
         passed = super().check_results()
+        if passed:
+            text = read_sim_log(self, SIM_LOG)
+            unknown = [
+                match[1]
+                for line in (text or "").splitlines()
+                if (match := _UNKNOWN_FLAG.fullmatch(line)) is not None
+            ]
+            if unknown:
+                names = ", ".join(f"'{name}'" for name in unknown)
+                self.reject(
+                    f"xezim does not know the option {names} and ignored it: fix `xezim_flags`"
+                )
+                return False
         if passed and self.settings.save_at is not None and "checkpoint" not in self.artifacts:
             self.reject(
                 f"`save_at` is {self.settings.save_at}, and xezim saved no checkpoint: the run "

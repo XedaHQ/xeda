@@ -3260,9 +3260,9 @@ UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The fl
   line comes after all output of the design, so output of the design cannot stand in for it.
   ``** Fatal`` and ``UVM_FATAL`` end the run with ``sim.ended_by`` ``fatal``. ``** Error``,
   ``UVM_ERROR``, ``[xezim][error]`` and a ``let`` error count as errors. So do the lines
-  ``Error: cannot save`` and ``Error: cannot restart from`` of a checkpoint, and the line
-  ``Warning: unknown flag`` that ``xezim`` prints for an option that it does not know and then
-  ignores. ``[xezim][fatal]`` is a fatal event like ``** Fatal``. ``** Warning`` and
+  ``Error: cannot save`` and ``Error: cannot restart from`` of a checkpoint: they are error events
+  that fail the run at the default ``fail_severity`` (``error``), and ``fail_severity`` applies to
+  them. ``[xezim][fatal]`` is a fatal event like ``** Fatal``. ``** Warning`` and
   ``UVM_WARNING`` count as warnings, and so do ``[xezim][warning]`` and ``[WARN]`` during the
   simulation, except the warning that the default phase timeout of UVM prints on every UVM run.
   So a failed assertion, an ``illegal_bins`` hit, a timing violation and a failed UVM test fail at
@@ -3272,6 +3272,9 @@ UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The fl
   closing line and exit status 1, and the error message says that the testbench called ``$stop``.
   A testbench ends a run with ``$finish``, and reports a failure with ``$error`` or ``$fatal``, or
   a UVM error or fatal report.
+* ``xezim`` ignores an option that it does not know and prints ``Warning: unknown flag``. Xeda
+  rejects the run for that line, whatever ``fail_severity`` is and also with cocotb. Fix
+  ``xezim_flags``. A failed ``--restore`` makes ``xezim`` exit with status 1.
 * A run that a signal stops fails: ``xezim`` exits with status 130 (SIGINT) or 143 (SIGTERM).
 * ``plusargs`` are the ``+NAME`` and ``+NAME=VALUE`` arguments that ``$test$plusargs`` and
   ``$value$plusargs`` read. Xeda puts them after the sources. ``random_seed`` sets ``+seed``.
@@ -3287,7 +3290,9 @@ UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The fl
 * ``save_at`` saves a checkpoint at the end of the last time slot at or before that time, and the
   run goes on. The file is ``checkpoint.ckpt`` in the run directory, and the artifact
   ``checkpoint`` names it. A run that ends before it saves fails. ``restore`` starts a run from a
-  checkpoint file. A checkpoint is valid only for the same design and the same ``xezim`` build.
+  checkpoint file, which must lie outside the run directory of the flow: Xeda empties and rewrites
+  that directory, so copy the checkpoint next to the design first. A checkpoint is valid only for
+  the same design and the same ``xezim`` build.
   A change of the file makes the run stale.
 * ``stop_time`` must be a positive whole number of nanoseconds. Planning refuses any other value.
   Without ``stop_time``, the flow lifts the default limit of 100 ms of simulated time, and a run

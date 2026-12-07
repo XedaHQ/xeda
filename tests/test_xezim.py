@@ -3,6 +3,7 @@
 import json
 import signal
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,8 @@ import pytest
 from xeda import Design
 from xeda._internal.design import SourceType
 from xeda._internal.flow import FlowSettingsException
+from xeda._internal.run_dir import RunDirectoryError
+from xeda._internal.flow.sim_evidence import SimEvent
 from xeda._internal.flow_runner import DefaultRunner, get_flow_class
 from xeda._internal.flows import Xezim
 from xeda._internal.flows.xezim import XezimTool, parse_xezim_log
@@ -210,12 +213,10 @@ def test_a_checkpoint_error_is_an_error(tmp_path: Path, line: str) -> None:
     assert (event.kind, event.message) == ("error", line[len("Error: ") :].strip())
 
 
-def test_an_unknown_option_is_an_error_wherever_it_is_printed(tmp_path: Path) -> None:
-    """The line comes before the timescale block, in the elaboration part of the log."""
+def test_an_unknown_option_is_no_event_of_the_log(tmp_path: Path) -> None:
+    """`check_results` rejects the run for it, so it is no event that `fail_severity` ranks."""
     text = "Warning: unknown flag '--bogus' (ignored)\n" + TIMESCALES + FINISHED
-    event = _evidence(tmp_path, text).events[0]
-    assert event.kind == "error"
-    assert "'--bogus'" in event.message
+    assert _evidence(tmp_path, text).events == [SimEvent(kind="finish", time=15)]
 
 
 def test_a_fatal_event_decides_the_end(tmp_path: Path) -> None:
@@ -1060,7 +1061,6 @@ def test_the_error_of_a_run_that_exits_with_status_1_says_the_cause(
     "state, text",
     [
         ("save_error", "cannot save"),
-        ("unknown_flag", "ignored the option '--bogus'"),
     ],
 )
 def test_a_run_with_a_silent_error_fails(
@@ -1071,10 +1071,96 @@ def test_a_run_with_a_silent_error_fails(
     assert text in flow.results["error"]["message"]
 
 
-def test_a_misspelled_flag_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    flow, _ = _fake(tmp_path, monkeypatch, "unknown_flag", xezim_flags=["--bogus"])
+@pytest.mark.parametrize("fail_severity", ["warning", "error", "fatal"])
+def test_a_misspelled_flag_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_severity: str
+) -> None:
+    """The option reaches the tool, and every `fail_severity` rejects the run."""
+    flow, command = _fake(
+        tmp_path, monkeypatch, "unknown_flag", xezim_flags=["--bogus"], fail_severity=fail_severity
+    )
+    assert "--bogus" in command
     assert not flow.succeeded
-    assert flow.results["sim.errors"] == 1
+    message = flow.results["error"]["message"]
+    assert "'--bogus'" in message and "fix `xezim_flags`" in message
+
+
+def test_a_correct_run_with_the_unknown_flag_state_passes_without_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow, command = _fake(tmp_path, monkeypatch, "unknown_flag")
+    assert "--bogus" not in command
+    assert flow.succeeded
+
+
+def test_a_misspelled_flag_rejects_a_cocotb_run_that_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "design"
+    root.mkdir()
+    (root / "dut.sv").write_text("module dut; endmodule\n")
+    design = Design(
+        name="d",
+        root=root,
+        rtl={"sources": ["dut.sv"], "top": "dut"},
+        tb={"sources": [], "cocotb": True},
+    )
+    flow = Xezim(Xezim.Settings(), design, tmp_path)
+    flow.start_run()
+    (flow.run_path / "results.xml").write_text(
+        '<testsuites><testsuite name="t" tests="1"><testcase name="ok"/></testsuite></testsuites>'
+    )
+    (flow.run_path / "sim.log").write_text("Warning: unknown flag '--bogus' (ignored)\n" + FINISHED)
+    assert flow.check_results() is False
+    assert "fix `xezim_flags`" in (flow.rejection or "")
+
+
+def test_a_checkpoint_inside_the_run_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Xeda empties the run directory of the flow, so a checkpoint there would be lost."""
+    inside = tmp_path / "runs" / "d" / "xezim" / "old.ckpt"
+    inside.parent.mkdir(parents=True)
+    (tmp_path / "runs" / ".xeda-run-root").write_text("")
+    inside.write_text("a checkpoint\n")
+    with pytest.raises(RunDirectoryError, match=r"old\.ckpt lies in .*empties and rewrites"):
+        _fake(tmp_path, monkeypatch, restore=inside)
+
+
+def test_a_generated_c_declaration_without_a_suffix_plans(tmp_path: Path) -> None:
+    """The generator has not run, so a pattern names no file and has no suffix to check."""
+    (tmp_path / "gen.py").write_text("")
+    (tmp_path / "tb.sv").write_text("module tb; endmodule\n")
+    design = Design(
+        name="d",
+        root=tmp_path,
+        rtl={
+            "sources": [{"path": "gen/*", "type": "C"}],
+            "top": None,
+            "generator": {
+                "executable": sys.executable,
+                "args": ["gen.py"],
+                "sources": ["gen.py"],
+            },
+        },
+        tb={"sources": ["tb.sv"], "top": "tb"},
+    )
+    Xezim.check_design_supported(design, _settings())
+
+
+def test_a_located_c_source_with_a_wrong_suffix_is_refused_before_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xeda._internal.flows.xezim import _check_foreign_suffix
+
+    (tmp_path / "model.txt").write_text("int one(void) { return 1; }\n")
+    design = Design(
+        name="d",
+        root=tmp_path,
+        rtl={"sources": [{"path": "model.txt", "type": "C"}], "top": None},
+    )
+    with pytest.raises(FlowSettingsException, match="only with one of the extensions"):
+        _check_foreign_suffix(design.rtl.sources[0])
 
 
 @pytest.mark.real_tool
