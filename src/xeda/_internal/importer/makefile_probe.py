@@ -1,0 +1,101 @@
+"""Opt-in Tier 2 Makefile probing via `make -n -B` and macOS-3.81-compatible variable dump.
+
+Never runs by default; callers must pass `--probe-make` explicitly.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Sequence
+
+from ..proc_utils import run_child
+
+_QUERY_VARS = (
+    "TOPFILE",
+    "BSVFILE",
+    "TOPMODULE",
+    "TOP_MODULE",
+    "BSC_PATH",
+    "BSV_PATH",
+    "BSC_COMP_FLAGS",
+    "BSC_COMPILATION_FLAGS",
+    "VERILOG_SOURCES",
+    "VHDL_SOURCES",
+    "TOPLEVEL",
+    "MODULE",
+    "REPO",
+)
+
+PROBE_WARNING = (
+    "`--probe-make` invokes `make -n`, which can still execute `$(shell ...)` expressions "
+    "inside the Makefile."
+)
+
+
+@dataclass
+class MakeProbeResult:
+    """Output of probing a Makefile with `make`."""
+
+    variables: dict[str, str] = field(default_factory=dict)
+    dry_run_lines: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def probe_makefile(
+    makefile: Path,
+    *,
+    targets: Sequence[str] = (),
+    timeout: float = 15.0,
+) -> MakeProbeResult:
+    """Probe `makefile` using `make -n -B` and a temporary query makefile (GNU Make 3.81 safe)."""
+    result = MakeProbeResult(warnings=[PROBE_WARNING])
+    make_bin = shutil.which("make")
+    if not make_bin:
+        result.warnings.append("`make` was not found on PATH; skipping `--probe-make`.")
+        return result
+
+    make_dir = makefile.resolve().parent
+    with tempfile.TemporaryDirectory(prefix="xeda_make_probe_") as tmp_dir:
+        query_mk = Path(tmp_dir) / "xeda_query.mk"
+        lines = [".PHONY: __xeda_dump_vars__", "__xeda_dump_vars__:"]
+        for var in _QUERY_VARS:
+            lines.append(f"\t@printf '%s=%s\\n' '{var}' '$({var})'")
+        query_mk.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        try:
+            proc = run_child(
+                [make_bin, "-s", "-f", makefile.name, "-f", str(query_mk), "__xeda_dump_vars__"],
+                cwd=make_dir,
+                timeout=timeout,
+            )
+            if proc.returncode == 0:
+                for raw_line in proc.stdout.splitlines():
+                    if "=" in raw_line:
+                        k, v = raw_line.split("=", 1)
+                        if v.strip():
+                            result.variables[k.strip()] = v.strip()
+            else:
+                result.warnings.append(
+                    f"`make` variable probe exited with status {proc.returncode}."
+                )
+        except Exception as exc:
+            result.warnings.append(f"`make` variable probe failed: {exc}")
+
+        if targets:
+            try:
+                proc2 = run_child(
+                    [make_bin, "-n", "-B", "-f", makefile.name, *targets],
+                    cwd=make_dir,
+                    timeout=timeout,
+                )
+                if proc2.stdout:
+                    result.dry_run_lines = [
+                        ln.strip() for ln in proc2.stdout.splitlines() if ln.strip()
+                    ]
+            except Exception as exc:
+                result.warnings.append(f"`make -n -B` failed: {exc}")
+
+    return result

@@ -80,6 +80,10 @@ REVIEWED_CWD_READS: dict[tuple[str, str], str] = {
     ("cli.py", "_load_design"): "the directory that an error message names",
     ("cli.py", "_selected_project"): "looking upward for a non-blocking parent-project hint",
     ("cli.py", "run"): "the default run root of a command",
+    (
+        "importer/cli.py",
+        "add_import_command.import_cmd",
+    ): "default target directory for xeda import",
     ("lint/cli.py", "add_lint_command.lint"): "resolving lint diagnostic paths relative to caller",
     ("project_cli.py", "add_project_commands.validate"): "resolving paths relative to the caller",
     ("scaffold.py", "add_scaffold_commands.init_cmd"): "default target directory for xeda init",

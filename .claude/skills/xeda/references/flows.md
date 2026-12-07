@@ -21,7 +21,7 @@ Simulate a Bluespec testbench compiled by bsc, with Bluesim or a Verilog simulat
 
 Reports: `sim.evidence`, `sim.ended_by`, `sim.time`, `sim.errors`, `sim.warnings`, `simulator`
 
-Artifacts: `log`, `simulation_log`, `waveform`, `cxx_log`, `cc_log`, `simulator`
+Artifacts: `log`, `simulation_log`, `waveform`, `cxx_log`, `cc_log`, `simulator`, `schedule`
 
 ### `ghdl_sim`
 
@@ -413,7 +413,7 @@ Compile a Bluespec (BSV or BH) design to Verilog with the Bluespec compiler, bsc
 
 Reports: `modules`
 
-Artifacts: `log`
+Artifacts: `log`, `schedule`
 
 ### `openroad`
 
