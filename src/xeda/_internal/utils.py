@@ -39,13 +39,10 @@ from typing import (
 )
 from xml.etree import ElementTree
 
-import pint
-
-
 from .dataclass import AtomicName, BaseModel, SettingText, XedaBaseModel
 from .frozen import FrozenDict, thaw
 from .package_paths import IMPL, impl_root
-from .units import Quantity, pint_quantity_text
+from .units import Quantity, is_pint_quantity, pint_quantity_text
 
 __all__ = [
     "SDF",
@@ -608,7 +605,7 @@ def json_encodable(obj: Any) -> Any:
         return with_json_keys(thaw(obj))
     if isinstance(obj, (set, frozenset)):
         return list(obj)  # as `json` itself writes a tuple; `str()` would write `{...}` text
-    if isinstance(obj, pint.Quantity):
+    if is_pint_quantity(obj):
         return pint_quantity_text(obj)  # as text with a unit, which a quantity setting reads
     as_json_value = getattr(obj, "as_json_value", None)
     if callable(as_json_value):

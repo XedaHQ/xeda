@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import copy
 import numbers
+import sys
 from collections.abc import Iterator, Mapping
 from typing import Any, TypeVar
 
-import pint
 from pydantic import BaseModel
 from pydantic_core import core_schema
+
+
+def _is_pint_quantity(value: Any) -> bool:
+    """Return whether `value` is a pint `Quantity` without importing pint unless loaded."""
+    pint_mod = sys.modules.get("pint")
+    return pint_mod is not None and isinstance(value, pint_mod.Quantity)
+
 
 __all__ = ["Frozen", "FrozenDict", "FrozenModel", "freeze", "quantity_texts", "thaw"]
 
@@ -126,6 +133,8 @@ def _plain_quantity(quantity: Any) -> Any:
 
 def _unpickle_frozen_quantity(magnitude: Any, units: Any) -> Any:
     """Make a frozen quantity of the application registry again, as a pickle holds it."""
+    import pint
+
     registry = pint.get_application_registry().get()
     return _build(_frozen_class(pint.Quantity), magnitude, units, registry)
 
@@ -213,7 +222,7 @@ def _reflected(name: str, operation: Any) -> Any:
     method does, on plain copies."""
 
     def method(self: Any, other: Any, *args: Any) -> Any:
-        if isinstance(other, pint.Quantity):
+        if _is_pint_quantity(other):
             plain = _plain_quantity(other)
             return getattr(type(plain), f"__{name}__")(plain, _plain_quantity(self), *args)
         return operation(_plain_quantity(self), other, *args)
@@ -244,7 +253,7 @@ def freeze(value: Any) -> Any:
         return FrozenDict({key: freeze(item) for key, item in value.items()})
     if isinstance(value, (list, tuple)):
         return tuple(freeze(item) for item in value)
-    if isinstance(value, pint.Quantity):
+    if _is_pint_quantity(value):
         return _frozen_quantity(value)  # `ito` changes a quantity in place
     return value
 
@@ -255,20 +264,22 @@ def thaw(value: Any) -> Any:
         return {key: thaw(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [thaw(item) for item in value]
-    if isinstance(value, pint.Quantity):
+    if _is_pint_quantity(value):
         return _plain_quantity(value)
     return value
 
 
 def quantity_texts(value: Any) -> Any:
     """Return `value` with every pint quantity written as quantity text (`10 ns`)."""
-    from .units import pint_quantity_text
-
     if isinstance(value, Mapping):
         return {key: quantity_texts(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [quantity_texts(item) for item in value]
-    return pint_quantity_text(value) if isinstance(value, pint.Quantity) else value
+    if _is_pint_quantity(value):
+        from .units import pint_quantity_text
+
+        return pint_quantity_text(value)
+    return value
 
 
 def _dump(value: Any, info: core_schema.SerializationInfo) -> Any:

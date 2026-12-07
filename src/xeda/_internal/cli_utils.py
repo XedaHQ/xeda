@@ -1,12 +1,16 @@
 """Utilities for the command-line interface."""
 
+from __future__ import annotations
+
 import json
 import logging
 import sys
 import traceback
 from contextlib import contextmanager
 from datetime import timedelta
+from importlib import import_module
 from typing import (
+    TYPE_CHECKING,
     Any,
     Dict,
     Iterable,
@@ -22,7 +26,6 @@ from typing import (
 )
 
 import click
-import yaml
 from click_extra import Command as ColorizedCommand
 from click_extra import Context as ColorizedContext
 from click_extra import Group as ColorizedGroup
@@ -48,15 +51,34 @@ from .cli_types import (
     output_format_option as output_format_option,
 )
 from .console import console, console_target, redirect_console, restore_console
-from .flow import Flow
-from .flow_runner import FlowNotFoundError, get_flow_class
-from .flow_runner.launch_report import results_of
-from .introspect import settings_class_info, type_str, unit_of
-from .introspect_types import SettingInfo
-from .outcomes import Result
-from .records import MetricInfo
-from .units import integer_with_unit, is_number_text, is_quantity_unit, number_text
-from .utils import json_encodable, with_json_keys
+
+if TYPE_CHECKING:
+    from .flow import Flow
+    from .flow_runner.launch_report import results_of as results_of
+    from .introspect_types import SettingInfo
+    from .outcomes import Result
+    from .records import MetricInfo
+
+_LAZY_IMPORTS = {
+    "results_of": (".flow_runner.launch_report", "results_of"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = target
+    value = getattr(import_module(module_name, __package__), attr)
+    globals()[name] = value
+    return value
+
+
+def _bind(*names: str) -> None:
+    for name in names:
+        if name not in globals():
+            globals()[name] = __getattr__(name)
+
 
 __all__ = [
     "ChainChoice",
@@ -219,6 +241,8 @@ def unit_after_space_hint(message: str, args: Sequence[str]) -> Optional[str]:
     """
     if not message.startswith(_EXTRA_ARGUMENT):
         return None
+    from .units import is_number_text, is_quantity_unit
+
     unit = message.removeprefix(_EXTRA_ARGUMENT).split(" ", 1)[0].removesuffix(")")
     if not is_quantity_unit(unit):
         return None
@@ -602,6 +626,8 @@ def emit_structured(data: Any, fmt: str, records: Optional[Sequence[Any]] = None
         for record in records:
             out.write(json.dumps(record, default=str) + "\n")
     elif fmt == "yaml":
+        import yaml
+
         yaml.safe_dump(data, out, sort_keys=False, default_flow_style=False, allow_unicode=True)
     else:
         raise click.UsageError(f"Unsupported output format: {fmt!r}")
@@ -624,6 +650,8 @@ def _metric_cells(value: Any, info: MetricInfo | None) -> tuple[str, str]:
             return f"{value:,}", ""
         return str(value), ""
     if _is_plain_number(value):
+        from .units import integer_with_unit, number_text
+
         kind = info.type  # a metric type, not a `SourceType`
         if kind == "integer" and isinstance(value, int):
             return integer_with_unit(value, info.unit)
@@ -644,6 +672,9 @@ def print_results(
     `metric_info` describes the metrics of `results` by their keys (`RunRecord.metric_info`). A
     metric shows with its unit. A key that it does not describe (`success`, `runtime`, ...) has no
     unit."""
+    from .units import number_text
+    from .utils import json_encodable, with_json_keys
+
     # The table shows what `results.json` holds: keys as that file writes them, so a key it can
     # write (a tuple, a `Path`) cannot crash the table printed after the run.
     results = with_json_keys(dict(results))
@@ -756,6 +787,7 @@ def print_run_tables(result: Result, design_name: str) -> None:
 
     The command line shows these when it is not asked for a machine-readable document. A node that
     was reused is shown as one that ran."""
+    _bind("results_of")
     for node in result.nodes.values():
         record = node.record
         if record is None:
@@ -863,6 +895,8 @@ def _definitions_tables(definitions: Dict[str, Any]) -> None:
         table.add_column("type", overflow="fold")
         table.add_column("unit", overflow="fold")
         table.add_column("description", overflow="fold")
+        from .introspect import type_str, unit_of
+
         for prop, prop_def in properties.items():
             if prop_def.get("hidden_from_schema"):
                 continue
@@ -887,6 +921,8 @@ def print_flow_settings(
     With `tier`, only the settings up to that tier are shown (`advanced` shows `common` and
     `advanced`). A table lists the `common` settings of the flow first, then a table for each
     further tier that has settings, then the settings that every flow accepts."""
+    from .introspect import settings_class_info
+
     flow_class = discover_flow_class(flow) if isinstance(flow, str) else flow
     info = settings_class_info(flow_class)
     shown = TIER_NAMES if tier is None else TIER_NAMES[: TIER_NAMES.index(tier) + 1]
@@ -922,6 +958,8 @@ def print_flow_settings(
 
 
 def discover_flow_class(flow: str) -> Type[Flow]:
+    from .flow_runner import FlowNotFoundError, get_flow_class
+
     try:
         return get_flow_class(flow)
     except FlowNotFoundError:

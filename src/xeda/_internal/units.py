@@ -19,21 +19,45 @@ import functools
 import math
 import numbers
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from decimal import Decimal
 from fractions import Fraction
-from typing import Any, ClassVar, NoReturn, Optional, Self, Union
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, Optional, Self, Union
 
-import pint
-from pint import PintError, UnitRegistry
 from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import PydanticCustomError, core_schema
 
-#: Units are case-sensitive, as in SI: "MHz" is megahertz, "mHz" millihertz, "nS" nanosiemens.
-#: (A case-insensitive registry left pint to pick among such homographs by hash seed.)
-unit_registry: UnitRegistry = UnitRegistry()
-Q_: Any = unit_registry.Quantity
+if TYPE_CHECKING:
+    from pint import UnitRegistry
+
+    unit_registry: UnitRegistry
+    Q_: Any
+
+
+def is_pint_quantity(value: Any) -> bool:
+    """Return whether `value` is a pint `Quantity` without importing pint unless loaded."""
+    pint_mod = sys.modules.get("pint")
+    return pint_mod is not None and isinstance(value, pint_mod.Quantity)
+
+
+@functools.cache
+def _unit_registry() -> UnitRegistry:
+    """Return the shared case-sensitive pint registry, built lazily on first use.
+
+    Units are case-sensitive, as in SI: "MHz" is megahertz, "mHz" millihertz, "nS" nanosiemens.
+    (A case-insensitive registry left pint to pick among such homographs by hash seed.)
+    """
+    from pint import UnitRegistry
+
+    return UnitRegistry()
+
+
+def _Q(value: Any, unit: Any = None) -> Any:
+    registry = _unit_registry()
+    return registry.Quantity(value) if unit is None else registry.Quantity(value, unit)
+
 
 #: The time and frequency units that clock and timing settings use. A unit in another letter case
 #: is a typo. It is rejected, and the message names the right spelling, because SI reads it as
@@ -63,7 +87,8 @@ def check_unit_case(unit: str, text: str) -> None:
 def _unit_name(unit: str, text: str) -> str:
     """Return the registry's name for `unit`, a single unit name as written in `text`."""
     check_unit_case(unit, text)
-    candidates = {prefix + name for prefix, name, _ in unit_registry.parse_unit_name(unit)}
+    registry = _unit_registry()
+    candidates = {prefix + name for prefix, name, _ in registry.parse_unit_name(unit)}
     if len(candidates) == 1:
         return candidates.pop()
     if candidates:
@@ -73,7 +98,7 @@ def _unit_name(unit: str, text: str) -> str:
             f"{', '.join(sorted(candidates))}; spell it out"
         )
     hint = ""
-    if unit.lower() != unit and unit_registry.parse_unit_name(unit.lower()):
+    if unit.lower() != unit and registry.parse_unit_name(unit.lower()):
         hint = f"; units are case-sensitive, did you mean {unit.lower()!r}?"
     raise ValueError(f"cannot interpret {text!r}: unit {unit!r} is not defined{hint}")
 
@@ -96,9 +121,9 @@ def _parse_unit_spec(spec: Any) -> tuple[float, str]:
 
 def _example(unit_name: str) -> str:
     """Return an example of how to write a quantity in `unit_name`, for error messages."""
-    if Q_(1.0, unit_name).is_compatible_with("Hz"):
+    if _Q(1.0, unit_name).is_compatible_with("Hz"):
         return "'200 MHz'"
-    if Q_(1.0, unit_name).is_compatible_with("s"):
+    if _Q(1.0, unit_name).is_compatible_with("s"):
         return "'5 ns'"
     return f"'1 {unit_name}'"
 
@@ -148,8 +173,10 @@ def convert_unit(value: Any, to_unit: str, from_unit: str | None = None) -> floa
         if from_unit is None:
             return magnitude
         from_scale, unit = _parse_unit_spec(from_unit)
+    from pint import PintError
+
     try:
-        result = float(Q_(magnitude, unit).to(to_name).m)
+        result = float(_Q(magnitude, unit).to(to_name).m)
     except PintError as e:
         raise ValueError(f"cannot interpret {value!r} as a quantity in {to_unit!r}: {e}") from e
     result = result * from_scale / to_scale
@@ -419,7 +446,7 @@ class Quantity:
             return value._magnitude
         if isinstance(value, Quantity):
             raise QuantityError(f"`{value}` is a {value.kind}, not a {cls.kind}")
-        if isinstance(value, pint.Quantity):
+        if is_pint_quantity(value):
             return cls._read_pint(value, field)
         where = "" if field is None else f"`{field}`: "
 
@@ -1101,10 +1128,14 @@ def is_metric_unit(text: str) -> bool:
 @functools.cache
 def _reference_registry() -> UnitRegistry:
     """Return a registry with the default definitions of pint, to check the meaning of a unit."""
+    from pint import UnitRegistry
+
     return UnitRegistry()
 
 
 def _in_base_units(registry: Any, text: str, magnitude: int = 1) -> Any:
+    from pint import PintError
+
     try:
         return registry.Quantity(magnitude, text).to_base_units()
     except PintError as error:
@@ -1146,6 +1177,8 @@ def pint_unit_text(units: Any, registry: Any) -> Optional[str]:
 
 def _named_by(units: Any, registry: Any) -> Iterator[str]:
     """Yield each unit text of Xeda that `registry` parses to `units`, whatever it means there."""
+    from pint import PintError
+
     for text in (*Quantity._kind_of_unit, *METRIC_ONLY_UNITS):  # pylint: disable=W0212
         try:
             if units == registry.parse_units(text):
@@ -1287,6 +1320,7 @@ __all__ = [
     "integer_with_unit",
     "is_metric_unit",
     "is_number_text",
+    "is_pint_quantity",
     "is_quantity_unit",
     "library_units",
     "measure_of",
@@ -1297,3 +1331,15 @@ __all__ = [
     "to_filter",
     "unit_registry",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "unit_registry":
+        registry = _unit_registry()
+        globals()["unit_registry"] = registry
+        return registry
+    if name == "Q_":
+        quantity = _unit_registry().Quantity
+        globals()["Q_"] = quantity
+        return quantity
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

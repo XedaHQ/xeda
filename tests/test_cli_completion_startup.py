@@ -327,3 +327,52 @@ def test_plain_completion_visible_options_match_the_normal_cli(words, help_args)
 def test_run_options_after_repeated_settings_are_preserved(shell):
     words = "xeda run ghdl_sim -s first.value=1 -s second.value=2 --run-r"
     assert "--run-root" in _candidates(shell, _complete(shell, words))
+
+
+CLI_STARTUP_BLOCKED_MODULES = (
+    impl_module("agent_skill"),
+    impl_module("design"),
+    impl_module("flow"),
+    impl_module("flow_runner"),
+    impl_module("flows"),
+    impl_module("introspect"),
+    impl_module("project"),
+    impl_module("tool"),
+    "xeda.introspect",
+    "pint",
+    "numpy",
+)
+
+
+def test_normal_cli_version_stays_light(tmp_path):
+    """`xeda --version` avoids importing flows, introspection, design models, and pint."""
+    report = tmp_path / "cli_modules.json"
+    probe = layout_script(
+        "import json, sys\n"
+        "from xeda.cli import cli\n"
+        "try:\n"
+        "    cli(['--version'], standalone_mode=False)\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        f"open({str(report)!r}, 'w').write(json.dumps(sorted(sys.modules)))\n"
+    )
+    env = os.environ.copy()
+    env.pop("_XEDA_COMPLETE", None)
+    env["NO_COLOR"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=HANG_GUARD,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Xeda v" in result.stdout
+    seen = set(json.loads(report.read_text()))
+    leaked = sorted(
+        mod
+        for mod in CLI_STARTUP_BLOCKED_MODULES
+        if any(name == mod or name.startswith(f"{mod}.") for name in seen)
+    )
+    assert not leaked, f"heavy modules imported on `xeda --version`: {leaked}"

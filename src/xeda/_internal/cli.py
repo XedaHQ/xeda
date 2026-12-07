@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, NoReturn, Optional, Tuple, Union
 
@@ -33,74 +34,211 @@ from .remote.commands import add_remote_commands
 from . import code_epoch
 from .types import UNSET, Question, Unset
 
+# Heavy execution, flow, and introspection modules stay out of CLI startup until a command runs.
+if TYPE_CHECKING:
+    import coloredlogs as coloredlogs
+    from rich.markup import escape as escape
+
+    from .agent_skill import (
+        SKILL_NAME as SKILL_NAME,
+        default_skill_dir as default_skill_dir,
+        generate_flows_reference as generate_flows_reference,
+        install_skill as install_skill,
+    )
+    from .cancel import CancelToken as CancelToken
+    from .cli_utils import (
+        dse_document as dse_document,
+        emit_structured as emit_structured,
+        experimental_text as experimental_text,
+        info_table as info_table,
+        machine_readable_mode as machine_readable_mode,
+        print_flow_settings as print_flow_settings,
+        print_results as print_results,
+        print_run_tables as print_run_tables,
+        resolve_format as resolve_format,
+        scrub_document as scrub_document,
+    )
+    from .design import (
+        Design as Design,
+        DesignFileParseError as DesignFileParseError,
+        target_name_problem as target_name_problem,
+    )
+    from .flow_runner import (
+        add_file_logger as add_file_logger,
+        get_flow_class as get_flow_class,
+    )
+    from .flow_runner.chains import parse_request as parse_request
+    from .flow_runner.dse import Dse as Dse
+    from .flow_runner.dse.dse_runner import (
+        RESULTS_SHOWN as RESULTS_SHOWN,
+        DseResult as DseResult,
+        load_optimizer_class as load_optimizer_class,
+        unsupported_flow_reason as unsupported_flow_reason,
+    )
+    from .flow_runner.error_codes import (
+        NO_SUCCESSFUL_RUN as NO_SUCCESSFUL_RUN,
+        public_error as public_error,
+        request_error_info as request_error_info,
+    )
+    from .flow_runner.launch_report import results_of as results_of
+    from .flow_runner.scrub import ScrubResult as ScrubResult, removed_summary as removed_summary
+    from .flow_runner.settings_layers import (
+        command_line_settings as command_line_settings,
+        command_line_table as command_line_table,
+    )
+    from .introspect import (
+        boards_info as boards_info,
+        design_info as design_info,
+        design_schema as design_schema,
+        flow_chain_cells as flow_chain_cells,
+        flows_info as flows_info,
+        optimizers_info as optimizers_info,
+        platforms_info as platforms_info,
+        results_info as results_info,
+    )
+    from .local_settings import LocalSettings as LocalSettings, local_settings as local_settings
+    from .log_context import launch_id_of as launch_id_of
+    from .outcomes import (
+        Outcome as Outcome,
+        run_document as run_document,
+        spec_document as spec_document,
+    )
+    from .plan import spec_document as spec_of
+    from .project import Project as Project
+    from .records import (
+        CANCELED as CANCELED,
+        INTERNAL_ERROR as INTERNAL_ERROR,
+        ErrorInfo as ErrorInfo,
+    )
+    from .remote_value import Remote as Remote
+    from .run_dir import RunDirectoryError as RunDirectoryError
+    from .spec import Spec as Spec
+    from .utils import (
+        ShortLoggerNames as ShortLoggerNames,
+        XedaException as XedaException,
+        settings_to_dict as settings_to_dict,
+    )
+    from .workspace import Workspace as Workspace
+    from .xedaproject import (
+        PROJECT_FILE_NAMES as PROJECT_FILE_NAMES,
+        resolve_project_file as resolve_project_file,
+    )
+    from xeda.errors import (
+        ProjectError as ProjectError,
+        RemoteError as RemoteError,
+        SettingsError as SettingsError,
+        SpecError as SpecError,
+        StaleRuntimeError as StaleRuntimeError,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "coloredlogs": ("coloredlogs", None),
+    "escape": ("rich.markup", "escape"),
+    "SKILL_NAME": (".agent_skill", "SKILL_NAME"),
+    "default_skill_dir": (".agent_skill", "default_skill_dir"),
+    "generate_flows_reference": (".agent_skill", "generate_flows_reference"),
+    "install_skill": (".agent_skill", "install_skill"),
+    "emit_structured": (".cli_utils", "emit_structured"),
+    "experimental_text": (".cli_utils", "experimental_text"),
+    "info_table": (".cli_utils", "info_table"),
+    "machine_readable_mode": (".cli_utils", "machine_readable_mode"),
+    "print_flow_settings": (".cli_utils", "print_flow_settings"),
+    "print_results": (".cli_utils", "print_results"),
+    "print_run_tables": (".cli_utils", "print_run_tables"),
+    "resolve_format": (".cli_utils", "resolve_format"),
+    "dse_document": (".cli_utils", "dse_document"),
+    "scrub_document": (".cli_utils", "scrub_document"),
+    "Design": (".design", "Design"),
+    "DesignFileParseError": (".design", "DesignFileParseError"),
+    "target_name_problem": (".design", "target_name_problem"),
+    "ProjectError": ("xeda.errors", "ProjectError"),
+    "SettingsError": ("xeda.errors", "SettingsError"),
+    "RemoteError": ("xeda.errors", "RemoteError"),
+    "SpecError": ("xeda.errors", "SpecError"),
+    "StaleRuntimeError": ("xeda.errors", "StaleRuntimeError"),
+    "LocalSettings": (".local_settings", "LocalSettings"),
+    "local_settings": (".local_settings", "local_settings"),
+    "Project": (".project", "Project"),
+    "PROJECT_FILE_NAMES": (".xedaproject", "PROJECT_FILE_NAMES"),
+    "resolve_project_file": (".xedaproject", "resolve_project_file"),
+    "add_file_logger": (".flow_runner", "add_file_logger"),
+    "get_flow_class": (".flow_runner", "get_flow_class"),
+    "parse_request": (".flow_runner.chains", "parse_request"),
+    "Dse": (".flow_runner.dse", "Dse"),
+    "RESULTS_SHOWN": (".flow_runner.dse.dse_runner", "RESULTS_SHOWN"),
+    "DseResult": (".flow_runner.dse.dse_runner", "DseResult"),
+    "load_optimizer_class": (".flow_runner.dse.dse_runner", "load_optimizer_class"),
+    "unsupported_flow_reason": (".flow_runner.dse.dse_runner", "unsupported_flow_reason"),
+    "NO_SUCCESSFUL_RUN": (".flow_runner.error_codes", "NO_SUCCESSFUL_RUN"),
+    "public_error": (".flow_runner.error_codes", "public_error"),
+    "request_error_info": (".flow_runner.error_codes", "request_error_info"),
+    "results_of": (".flow_runner.launch_report", "results_of"),
+    "CANCELED": (".records", "CANCELED"),
+    "INTERNAL_ERROR": (".records", "INTERNAL_ERROR"),
+    "ErrorInfo": (".records", "ErrorInfo"),
+    "ScrubResult": (".flow_runner.scrub", "ScrubResult"),
+    "removed_summary": (".flow_runner.scrub", "removed_summary"),
+    "launch_id_of": (".log_context", "launch_id_of"),
+    "command_line_settings": (".flow_runner.settings_layers", "command_line_settings"),
+    "command_line_table": (".flow_runner.settings_layers", "command_line_table"),
+    "boards_info": (".introspect", "boards_info"),
+    "design_info": (".introspect", "design_info"),
+    "design_schema": (".introspect", "design_schema"),
+    "flow_chain_cells": (".introspect", "flow_chain_cells"),
+    "flows_info": (".introspect", "flows_info"),
+    "optimizers_info": (".introspect", "optimizers_info"),
+    "platforms_info": (".introspect", "platforms_info"),
+    "results_info": (".introspect", "results_info"),
+    "RunDirectoryError": (".run_dir", "RunDirectoryError"),
+    "Outcome": (".outcomes", "Outcome"),
+    "run_document": (".outcomes", "run_document"),
+    "spec_document": (".outcomes", "spec_document"),
+    "spec_of": (".plan", "spec_document"),
+    "CancelToken": (".cancel", "CancelToken"),
+    "Remote": (".remote_value", "Remote"),
+    "Spec": (".spec", "Spec"),
+    "Workspace": (".workspace", "Workspace"),
+    "ShortLoggerNames": (".utils", "ShortLoggerNames"),
+    "XedaException": (".utils", "XedaException"),
+    "settings_to_dict": (".utils", "settings_to_dict"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = target
+    mod = import_module(module_name, __package__ if module_name.startswith(".") else None)
+    value = mod if attr is None else getattr(mod, attr)
+    globals()[name] = value
+    return value
+
+
+def _bind(*names: str) -> None:
+    """Bind lazy module names into `globals()` without replacing test monkeypatches."""
+    for name in names:
+        if name not in globals():
+            globals()[name] = __getattr__(name)
+
+
+def _bind_all() -> None:
+    """Bind every lazy CLI dependency for commands that drive launches or sweeps."""
+    _bind(*_LAZY_IMPORTS)
+
+
 # Click resolves completion before invoking command callbacks. Share the declarations below,
 # but keep execution and help-rendering dependencies out of a completion process.
 if TYPE_CHECKING or not os.environ.get("_XEDA_COMPLETE"):
-    import coloredlogs
     from click_extra import HelpKeywords
-    from rich.markup import escape
 
-    from .agent_skill import SKILL_NAME, default_skill_dir, generate_flows_reference, install_skill
+    from .cli_completion import dispatch_shell_completion
     from .cli_utils import (
         HELP_FORMATTER_SETTINGS,
         XedaCommand,
         XedaHelpGroup as _XedaHelpGroup,
-        emit_structured,
-        experimental_text,
-        info_table,
-        machine_readable_mode,
-        print_flow_settings,
-        print_results,
-        print_run_tables,
-        resolve_format,
-        dse_document,
-        scrub_document,
     )
     from .console import console
-    from .design import Design, DesignFileParseError, target_name_problem
-    from xeda.errors import ProjectError, SettingsError
-    from .local_settings import LocalSettings, local_settings
-    from .project import Project
-    from .xedaproject import PROJECT_FILE_NAMES, resolve_project_file
-    from .flow_runner import (
-        add_file_logger,
-        get_flow_class,
-    )
-    from .flow_runner.chains import parse_request
-    from .flow_runner.dse import Dse
-    from .flow_runner.dse.dse_runner import (
-        RESULTS_SHOWN,
-        DseResult,
-        load_optimizer_class,
-        unsupported_flow_reason,
-    )
-    from .flow_runner.error_codes import NO_SUCCESSFUL_RUN, public_error, request_error_info
-    from .flow_runner.launch_report import results_of
-    from .records import CANCELED, INTERNAL_ERROR, ErrorInfo
-    from .flow_runner.scrub import ScrubResult, removed_summary
-    from .log_context import launch_id_of
-    from .flow_runner.settings_layers import command_line_settings, command_line_table
-    from .introspect import (
-        boards_info,
-        design_info,
-        design_schema,
-        flow_chain_cells,
-        flows_info,
-        optimizers_info,
-        platforms_info,
-        results_info,
-    )
-    from xeda.errors import RemoteError, SpecError, StaleRuntimeError
-    from .run_dir import RunDirectoryError
-    from .outcomes import Outcome, run_document, spec_document
-    from .plan import spec_document as spec_of
-    from .cancel import CancelToken
-    from .remote_value import Remote
-    from .spec import Spec
-    from .workspace import Workspace
-    from .utils import ShortLoggerNames, XedaException, settings_to_dict
-
-    from .cli_completion import dispatch_shell_completion
 
     class XedaHelpGroup(_XedaHelpGroup):
         """Help group with Xeda's local, lightweight completion dispatch."""
@@ -166,6 +304,7 @@ def _log_level_option(func):
 
 
 def setup_logger(log_level, detailed_logs, log_to_file: Optional[Path] = None):
+    _bind("coloredlogs", "ShortLoggerNames", "add_file_logger")
     root = logging.getLogger()
     root.setLevel(log_level)
     before = list(root.handlers)
@@ -282,6 +421,15 @@ def list_flows(output_format: str, json_flag: bool):
     `flow.output` marks a relation that needs that output named. A flow that declares no inputs
     or outputs runs alone.
     """
+    _bind(
+        "resolve_format",
+        "flows_info",
+        "emit_structured",
+        "info_table",
+        "escape",
+        "experimental_text",
+        "flow_chain_cells",
+    )
     fmt = resolve_format(output_format, json_flag)
     info = flows_info()
     if fmt != "table":
@@ -342,6 +490,7 @@ def list_settings(flow, output_format: str, json_flag: bool, common: bool, tier:
     """Show every setting of FLOW_NAME that can be given as `-s FLOW_NAME.KEY=VALUE` or in a design file.
 
     A setting of a group has a dotted name (`global_placement.timing_driven.enabled`)."""
+    _bind("print_flow_settings", "resolve_format")
     print_flow_settings(
         flow,
         output_format=resolve_format(output_format, json_flag),
@@ -367,6 +516,7 @@ def list_results(flow, output_format: str, json_flag: bool):
     The record `results.json` holds the metrics. Each metric has a path, a type and a unit. A
     metric in the units of the platform has no unit. An artifact is a file of the run directory,
     such as a log or a report. It has a key and a condition."""
+    _bind("resolve_format", "results_info", "emit_structured", "info_table", "escape")
     fmt = resolve_format(output_format, json_flag)
     info = results_info(flow)
     if fmt != "table":
@@ -422,6 +572,7 @@ def design_schema_cmd(output_format: str, json_flag: bool):
     Use it to check the structure of a design file or to write one. The schema does not catch
     every invalid file: it accepts unknown keys, which the design loader refuses.
     """
+    _bind("emit_structured", "design_schema", "resolve_format")
     emit_structured(design_schema(), resolve_format(output_format, json_flag))
 
 
@@ -430,6 +581,7 @@ def design_schema_cmd(output_format: str, json_flag: bool):
 def list_boards(output_format: str, json_flag: bool):
     """List the FPGA boards that Xeda ships. A board name is a value of the `board` setting of an
     FPGA flow."""
+    _bind("resolve_format", "boards_info", "emit_structured", "info_table", "escape")
     fmt = resolve_format(output_format, json_flag)
     info = boards_info()
     if fmt != "table":
@@ -461,6 +613,7 @@ def list_platforms(output_format: str, json_flag: bool):
     through the setting `platform`, or through `platform_file` for a platform file of your own.
     Each platform shows whether its PDK files are installed in the default store (`~/.ciel`). The
     command only looks at the files. `xeda pdk install` installs a platform."""
+    _bind("resolve_format", "platforms_info", "emit_structured", "info_table", "escape")
     fmt = resolve_format(output_format, json_flag)
     info = platforms_info()
     if fmt != "table":
@@ -560,6 +713,7 @@ add_remote_commands(remote_group, XedaCommand, CONTEXT_SETTINGS)
 @output_format_option()
 def list_optimizers(output_format: str, json_flag: bool):
     """List the optimizers that `xeda dse --optimizer <name>` accepts, and their settings."""
+    _bind("resolve_format", "optimizers_info", "emit_structured", "info_table", "escape")
     fmt = resolve_format(output_format, json_flag)
     info = optimizers_info()
     if fmt != "table":
@@ -681,6 +835,7 @@ Example: xeda run yosys_fpga+nextpnr+fpga_pack design.yaml
 def _request_table(items: Iterable[str] | str | None) -> dict[str, Any]:
     """Return the `-s` items as the settings table of a request document. Items that cannot be
     read give an empty table: the launch reports them."""
+    _bind("command_line_table")
     try:
         return command_line_table(list(items or ()))
     except ValueError:
@@ -692,6 +847,7 @@ def _load_design(
 ) -> Design:
     """Return the design that the command selects: the file of the argument, else a design of the
     project. `updates` are the `--design-updates` items."""
+    _bind("Design", "PROJECT_FILE_NAMES", "ProjectError", "settings_to_dict")
     merged = settings_to_dict(list(updates)) if updates else {}
     if isinstance(design, Path):
         selected = Design.load(design, target=None if target is UNSET else target)
@@ -726,6 +882,7 @@ def _selected_project(xedaproject: Any, design: Any) -> Project | None:
     design file that the project lists is refused, and so is a name that is no file but is the
     name of a design of the project: select a project design with `--design-name`, so that one
     design never has two identities."""
+    _bind("DesignFileParseError", "Project", "ProjectError", "resolve_project_file")
     path = resolve_project_file(xedaproject)
     project = None if path is None else Project.load(path)
     if design is not None and project is not None:
@@ -753,6 +910,7 @@ def _cli_local_settings(
     A design file given on the command line gets the user file, and no layer from the project or
     from the project-local file. The project-local `run_root` still counts for the run root,
     since the run root is a fact of the machine and not a setting of the design."""
+    _bind("local_settings")
     settings = local_settings(project, config=None if no_config else config or UNSET)
     if design is not None:
         settings = dataclasses.replace(settings, local={})
@@ -884,6 +1042,7 @@ def _say_scrub(message: str) -> None:
 def _print_scrub_result(result: ScrubResult) -> None:
     """Say what a scrub did: the links it skipped, the directories that were gone or kept, and
     how many it removed."""
+    _bind("removed_summary")
     for link, reason in result.reasons.items():
         _say_scrub(f"skipped {link}: {reason}")
     for gone in result.gone:
@@ -917,6 +1076,7 @@ def _print_plan(document: Mapping[str, Any], *, host: str | None = None) -> None
     <reason>`, `rejected: <message>` or `blocked: <reason>`), its input origins, the outputs that a
     consumer switches on and its deliveries. A line `tool: <program> ...` says whether the main
     program is on the `PATH` of the node (`PlanNode.executable_check`)."""
+    _bind("get_flow_class")
     spec = document["spec"]
     target = f", target {spec['target']}" if spec.get("target") else ""
     where = f" on {host}" if host else ""
@@ -1221,6 +1381,7 @@ def run(
 ):
     """Run a flow or a chain."""
     assert ctx
+    _bind_all()
     # FLOW is the canonical request text. The results, the settings and the exit status are
     # those of its last flow.
     _refuse_both_config_options(config, no_config)
@@ -1627,6 +1788,7 @@ def dse(
     json_flag: bool = False,
 ):
     """Run a design-space exploration, for example a search for the maximum frequency."""
+    _bind_all()
     if json_flag:
         # From here on, stdout belongs to the JSON document.
         machine_readable_mode()
@@ -1865,6 +2027,7 @@ def scrub(ctx: click.Context, flow, design_name, target, run_root, yes, json_fla
     that target are removed. Xeda lists the run directories and asks once for confirmation, on a
     terminal only; --yes answers yes. Without a terminal, and without --yes, it removes nothing. It skips a link that is named like a run directory but does not lead to a
     run directory of the flow beside it, and says so."""
+    _bind_all()
     if json_flag:
         machine_readable_mode()
     workspace: Workspace | None = None
@@ -1929,6 +2092,7 @@ def skill():
 @click.option("--force", is_flag=True, default=False, help="Overwrite an existing installation.")
 def skill_install(dest_dir: Optional[Path], force: bool):
     """Install the Xeda agent skill into DIR/xeda (default: ./.claude/skills/xeda)."""
+    _bind("SKILL_NAME", "default_skill_dir", "install_skill")
     dest_dir = dest_dir or default_skill_dir()
     try:
         written = install_skill(dest_dir, force=force)
@@ -1948,6 +2112,7 @@ def skill_install(dest_dir: Optional[Path], force: bool):
 )
 def skill_reference():
     """Print the generated flow catalog to stdout, without writing anything."""
+    _bind("generate_flows_reference")
     sys.stdout.write(generate_flows_reference())
 
 
