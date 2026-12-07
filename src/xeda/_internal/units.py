@@ -1126,7 +1126,7 @@ def is_metric_unit(text: str) -> bool:
 
 
 @functools.cache
-def _reference_registry() -> UnitRegistry:
+def _reference_registry() -> "UnitRegistry":
     """Return a registry with the default definitions of pint, to check the meaning of a unit."""
     from pint import UnitRegistry
 
