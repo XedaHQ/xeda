@@ -31,6 +31,7 @@ from .cli_types import refuse_both_config_options as _refuse_both_config_options
 from .lint.cli import add_lint_command
 from .pdk_cli import add_pdk_commands
 from .project_cli import add_project_commands
+from .scaffold import add_scaffold_commands
 from .tools_cli import add_tools_commands
 from .remote.commands import add_remote_commands
 from . import code_epoch
@@ -711,6 +712,7 @@ def remote_group():
 add_remote_commands(remote_group, XedaCommand, CONTEXT_SETTINGS)
 add_project_commands(cli, XedaCommand, CONTEXT_SETTINGS)
 add_lint_command(cli, XedaCommand, CONTEXT_SETTINGS)
+add_scaffold_commands(cli, XedaCommand, CONTEXT_SETTINGS)
 
 
 @cli.command(

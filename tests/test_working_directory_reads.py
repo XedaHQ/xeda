@@ -82,6 +82,7 @@ REVIEWED_CWD_READS: dict[tuple[str, str], str] = {
     ("cli.py", "run"): "the default run root of a command",
     ("lint/cli.py", "add_lint_command.lint"): "resolving lint diagnostic paths relative to caller",
     ("project_cli.py", "add_project_commands.validate"): "resolving paths relative to the caller",
+    ("scaffold.py", "add_scaffold_commands.init_cmd"): "default target directory for xeda init",
     ("design.py", "design_relative_root"): "a design file or resource given outside a design load",
     (
         "flow_runner/default_runner.py",
