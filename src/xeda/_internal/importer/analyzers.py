@@ -111,7 +111,9 @@ _BH_VERILOG_PRAGMA_RE = re.compile(r"\{-\#\s*verilog\s+([A-Za-z_][A-Za-z0-9_]*)\
 _BH_MOD_SIG_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_]*)\s*::\s*Module\s+([A-Za-z0-9_()\[\]\s]+)", re.MULTILINE
 )
-_CPP_DIRECTIVE_RE = re.compile(r"^\s*#\s*(ifdef|ifndef|elif|if)\s+(.+)$", re.MULTILINE)
+_CPP_DIRECTIVE_RE = re.compile(
+    r"^[ \t]*#[ \t]*(ifdef|ifndef|if|elif|else|endif)\b([^\n]*)$", re.MULTILINE
+)
 _CPP_IDENT_RE = re.compile(r"\b(?:defined\s*\(\s*)?([A-Z][A-Z0-9_]{1,})\b")
 _BVI_RE = re.compile(r'import\s+"BVI"')
 _BDPI_RE = re.compile(r'import\s+"BDPI"')
@@ -127,6 +129,7 @@ class _BsFileInfo:
     empty_modules: list[str] = field(default_factory=list)
     has_cpp: bool = False
     cpp_macros: list[str] = field(default_factory=list)
+    exclusive_macro_groups: list[tuple[str, ...]] = field(default_factory=list)
     has_bvi: bool = False
     has_bdpi: bool = False
     has_finish: bool = False
@@ -187,12 +190,40 @@ def _parse_bluespec_file(path: Path) -> _BsFileInfo:
                 empty_modules.append(mod_name)
 
     cpp_macros: list[str] = []
+    exclusive_groups: list[tuple[str, ...]] = []
+    cond_stack: list[list[str] | None] = []
     has_cpp = False
     for m in _CPP_DIRECTIVE_RE.finditer(raw):
         has_cpp = True
-        for ident in _CPP_IDENT_RE.findall(m.group(2)):
-            if ident not in ("BSV", "BLUESIM") and ident not in cpp_macros:
+        kw, expr = m.group(1), m.group(2)
+        idents = [ident for ident in _CPP_IDENT_RE.findall(expr) if ident not in ("BSV", "BLUESIM")]
+        for ident in idents:
+            if ident not in cpp_macros:
                 cpp_macros.append(ident)
+        is_positive_single = (
+            len(idents) == 1
+            and "!" not in expr
+            and "&&" not in expr
+            and "||" not in expr
+            and "==" not in expr
+        )
+        if kw in ("ifdef", "if"):
+            cond_stack.append([idents[0]] if is_positive_single else None)
+        elif kw == "ifndef":
+            cond_stack.append(None)
+        elif kw == "elif" and cond_stack:
+            top_chain = cond_stack[-1]
+            if top_chain is not None and is_positive_single:
+                if idents[0] not in top_chain:
+                    top_chain.append(idents[0])
+            else:
+                cond_stack[-1] = None
+        elif kw == "endif" and cond_stack:
+            finished = cond_stack.pop()
+            if finished is not None and len(finished) >= 2:
+                grp = tuple(finished)
+                if grp not in exclusive_groups:
+                    exclusive_groups.append(grp)
 
     return _BsFileInfo(
         path=path.resolve(),
@@ -203,6 +234,7 @@ def _parse_bluespec_file(path: Path) -> _BsFileInfo:
         empty_modules=empty_modules,
         has_cpp=has_cpp,
         cpp_macros=cpp_macros,
+        exclusive_macro_groups=exclusive_groups,
         has_bvi=bool(_BVI_RE.search(text)),
         has_bdpi=bool(_BDPI_RE.search(text)),
         has_finish="$finish" in text,
@@ -421,10 +453,18 @@ def analyze_bluespec(
     rtl_defines: dict[str, Any] = dict(make_info.bsc_defines) if make_info else {}
     targets: dict[str, dict[str, Any]] = {}
 
-    # Detect numbered/mutually exclusive variant macros like OPTION1..OPTION4 in source files.
-    variant_macros = [m for m in all_cpp_macros if re.fullmatch(r"[A-Z]+_?[0-9]+", m)]
-    if len(variant_macros) >= 2:
-        # Remove any single selected variant macro from base defines so targets select cleanly.
+    # Detect mutually exclusive `#ifdef` / `#elif` boolean variant macro chains (e.g. `#ifdef
+    # OPTION1` .. `#elif defined(OPTION4)`), preserving independent `#ifdef` blocks, valued
+    # defines (`-D OPTION1=7`), and multi-macro selections.
+    distinct_groups: list[tuple[str, ...]] = []
+    for info in ordered:
+        for grp in info.exclusive_macro_groups:
+            if grp not in distinct_groups:
+                distinct_groups.append(grp)
+    variant_macros: list[str] = list(distinct_groups[0]) if len(distinct_groups) == 1 else []
+    active_variants = [vm for vm in variant_macros if vm in rtl_defines]
+    has_valued_variant = any(not isinstance(rtl_defines[vm], bool) for vm in active_variants)
+    if len(variant_macros) >= 2 and len(active_variants) <= 1 and not has_valued_variant:
         for vm in variant_macros:
             rtl_defines.pop(vm, None)
             targets[vm.lower()] = {"rtl": {"defines": {vm: True}}}
@@ -480,7 +520,9 @@ _SV_MOD_RE = re.compile(
     r"\bmodule\s+(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_]*)\b([^;]*);", re.DOTALL
 )
 _SV_INST_RE = re.compile(
-    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:#\s*\([^;]*?\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\(",
+    r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"(?:[ \t]*#\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\))*\)\s*|\s+)"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b[ \t]*\(",
     re.MULTILINE,
 )
 _SV_KEYWORDS = frozenset(
@@ -491,9 +533,14 @@ _SV_KEYWORDS = frozenset(
         "else",
         "for",
         "while",
+        "do",
         "case",
         "casex",
         "casez",
+        "unique",
+        "unique0",
+        "priority",
+        "default",
         "always",
         "always_ff",
         "always_comb",
@@ -502,10 +549,13 @@ _SV_KEYWORDS = frozenset(
         "assign",
         "begin",
         "end",
+        "fork",
+        "disable",
         "function",
         "task",
         "generate",
         "endgenerate",
+        "genvar",
         "return",
         "repeat",
         "forever",
@@ -522,6 +572,14 @@ _SV_KEYWORDS = frozenset(
         "package",
         "interface",
         "program",
+        "import",
+        "export",
+        "bind",
+        "automatic",
+        "static",
+        "const",
+        "virtual",
+        "extern",
         "wire",
         "reg",
         "logic",
@@ -533,6 +591,20 @@ _SV_KEYWORDS = frozenset(
         "input",
         "output",
         "inout",
+        "and",
+        "or",
+        "nand",
+        "nor",
+        "xor",
+        "xnor",
+        "not",
+        "buf",
+        "bufif0",
+        "bufif1",
+        "notif0",
+        "notif1",
+        "pullup",
+        "pulldown",
     }
 )
 
@@ -614,65 +686,83 @@ def analyze_verilog(
     mod_ports_empty: dict[str, bool] = {}
     mod_has_tb_hints: dict[str, bool] = {}
     mod_has_delay: dict[str, bool] = {}
+    mod_clock: dict[str, str] = {}
     instantiated: set[str] = set()
-    clock_guess: str | None = None
+    scanned_files: set[Path] = set()
 
-    for f in ordered_files:
+    def _scan_sv_file(f: Path) -> None:
+        if f in scanned_files:
+            return
+        scanned_files.add(f)
         text = f.read_text(encoding="utf-8", errors="replace")
         clean = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
         clean = re.sub(r"//[^\n]*", "", clean)
-        if _SV_PKG_RE.search(clean):
+        if _SV_PKG_RE.search(clean) and f not in pkg_files:
             pkg_files.append(f)
         for m in _SV_MOD_RE.finditer(clean):
             mname, header = m.group(1), m.group(2)
             mod_to_file[mname] = f
             # Empty port list (no parentheses or empty `()`).
             port_part = re.sub(r"#\s*\([^)]*\)", "", header, flags=re.DOTALL).strip()
-            mod_ports_empty[mname] = (
-                not port_part or re.fullmatch(r"\(\s*\)", port_part) is not None
+            is_empty_ports = not port_part or re.fullmatch(r"\(\s*\)", port_part) is not None
+            mod_ports_empty[mname] = is_empty_ports
+            has_delay = bool(re.search(r"always\s*#\d|initial\b", clean))
+            mod_has_delay[mname] = has_delay
+            # Do not classify a module with ports as a testbench solely from `$fatal` assertions.
+            is_named_tb = mname.lower().startswith("tb_") or mname.lower().endswith("_tb")
+            mod_has_tb_hints[mname] = is_named_tb or (
+                is_empty_ports
+                and ("tb" in f.stem.lower() or "$finish" in clean or "$fatal" in clean or has_delay)
             )
-            mod_has_tb_hints[mname] = (
-                mname.lower().startswith("tb_")
-                or mname.lower().endswith("_tb")
-                or "tb" in f.stem.lower()
-                or "$finish" in clean
-                or "$fatal" in clean
-            )
-            mod_has_delay[mname] = bool(re.search(r"always\s*#\d|initial\b", clean))
-            if clock_guess is None:
-                m_clk = re.search(r"\b(clk|clock|CLK|i_clk|clk_i)\b", header)
-                if m_clk:
-                    clock_guess = m_clk.group(1)
+            m_clk = re.search(r"\b(clk|clock|CLK|i_clk|clk_i)\b", header)
+            if m_clk:
+                mod_clock[mname] = m_clk.group(1)
         for m in _SV_INST_RE.finditer(clean):
-            callee = m.group(1)
-            if callee not in _SV_KEYWORDS:
+            callee, inst_name = m.group(1), m.group(2)
+            if callee not in _SV_KEYWORDS and inst_name not in _SV_KEYWORDS:
                 instantiated.add(callee)
 
-    # Resolve any instantiated modules from filelist `-y` library directories; report if unresolved.
+    for f in ordered_files:
+        _scan_sv_file(f)
+
+    # Iteratively resolve instantiated modules from `-y` library directories, scanning newly
+    # added files for transitive dependencies; record any still-missing modules.
     if filelist and filelist.libdirs:
-        missing_mods = sorted(m for m in instantiated if m not in mod_to_file)
-        for mod_name in missing_mods:
-            resolved_lib: Path | None = None
-            for ldir in filelist.libdirs:
-                for ext in (".sv", ".v"):
-                    cand_lib = (ldir / f"{mod_name}{ext}").resolve()
-                    if cand_lib.is_file():
-                        resolved_lib = cand_lib
+        reported_missing: set[str] = set()
+        while True:
+            missing_mods = sorted(
+                m for m in instantiated if m not in mod_to_file and m not in reported_missing
+            )
+            if not missing_mods:
+                break
+            made_progress = False
+            for mod_name in missing_mods:
+                resolved_lib: Path | None = None
+                for ldir in filelist.libdirs:
+                    for ext in (".sv", ".v"):
+                        cand_lib = (ldir / f"{mod_name}{ext}").resolve()
+                        if cand_lib.is_file():
+                            resolved_lib = cand_lib
+                            break
+                    if resolved_lib is not None:
                         break
                 if resolved_lib is not None:
-                    break
-            if resolved_lib is not None:
-                if resolved_lib not in ordered_files:
-                    ordered_files.append(resolved_lib)
-                    mod_to_file[mod_name] = resolved_lib
-            else:
-                unresolved.append(
-                    UnresolvedItem(
-                        kind="libdir",
-                        name=mod_name,
-                        reason=f"Module `{mod_name}` not found in local files or `-y` library directories.",
+                    if resolved_lib not in ordered_files:
+                        ordered_files.append(resolved_lib)
+                    mod_to_file.setdefault(mod_name, resolved_lib)
+                    _scan_sv_file(resolved_lib)
+                    made_progress = True
+                else:
+                    reported_missing.add(mod_name)
+                    unresolved.append(
+                        UnresolvedItem(
+                            kind="libdir",
+                            name=mod_name,
+                            reason=f"Module `{mod_name}` not found in local files or `-y` library directories.",
+                        )
                     )
-                )
+            if not made_progress:
+                break
 
     slang_tops = _try_slang_tops(ordered_files, root)
     top_candidates = [
@@ -693,6 +783,7 @@ def analyze_verilog(
     else:
         rtl_tops = [m for m in rtl_mods if m not in instantiated]
         rtl_top = rtl_tops[0] if rtl_tops else (rtl_mods[0] if rtl_mods else None)
+    clock_guess = mod_clock.get(rtl_top) if rtl_top else None
 
     rtl_file_set = {mod_to_file[m] for m in rtl_mods if m in mod_to_file}
     tb_file_set = {mod_to_file[m] for m in tb_mods if m in mod_to_file}
@@ -778,13 +869,20 @@ def analyze_vhdl(
     design_name: str,
     design_file: str,
     local_files: Sequence[Path],
+    filelist: FilelistInfo | None = None,
     make_info: StaticMakeInfo | None = None,
     cocotb_files: Sequence[Path] = (),
 ) -> ImportCandidate:
     """Analyze a VHDL design directory and topologically order packages before entities."""
     root = design_dir.resolve()
-    provenance: list[Provenance] = list(make_info.provenance) if make_info else []
-    unresolved: list[UnresolvedItem] = list(make_info.unresolved) if make_info else []
+    provenance: list[Provenance] = []
+    unresolved: list[UnresolvedItem] = []
+    if filelist:
+        provenance.extend(filelist.provenance)
+        unresolved.extend(filelist.unresolved)
+    if make_info:
+        provenance.extend(make_info.provenance)
+        unresolved.extend(make_info.unresolved)
 
     files = sorted(f.resolve() for f in local_files if f.suffix.lower() in (".vhd", ".vhdl"))
     pkg_to_file: dict[str, Path] = {}
@@ -833,6 +931,7 @@ def analyze_vhdl(
     # Topological order: packages and referenced entities before dependents.
     ordered: list[Path] = []
     visited: set[Path] = set()
+    missing_vhdl_deps: set[str] = set()
 
     def _visit(path: Path) -> None:
         if path in visited:
@@ -840,7 +939,18 @@ def analyze_vhdl(
         visited.add(path)
         for dep_name in sorted(file_deps.get(path, ())):
             dep_file = pkg_to_file.get(dep_name) or entity_to_file.get(dep_name)
-            if dep_file is not None and dep_file != path:
+            if dep_file is None:
+                if dep_name not in missing_vhdl_deps:
+                    missing_vhdl_deps.add(dep_name)
+                    unresolved.append(
+                        UnresolvedItem(
+                            kind="vhdl_unit",
+                            name=dep_name,
+                            reason=f"Referenced VHDL unit `work.{dep_name}` not found in local sources.",
+                            source=_rel_posix(path, root),
+                        )
+                    )
+            elif dep_file != path:
                 _visit(dep_file)
         ordered.append(path)
 

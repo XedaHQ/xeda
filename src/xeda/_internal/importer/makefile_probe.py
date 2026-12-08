@@ -1,4 +1,4 @@
-"""Opt-in Tier 2 Makefile probing via `make -n -B` and macOS-3.81-compatible variable dump.
+"""Opt-in Tier 2 Makefile probing via GNU Make `$(info ...)` and `make -n -B`.
 
 Never runs by default; callers must pass `--probe-make` explicitly.
 """
@@ -32,9 +32,11 @@ _QUERY_VARS = (
     "REPO",
 )
 
+_VAR_PREFIX = "__XEDA_VAR__"
+
 PROBE_WARNING = (
-    "`--probe-make` invokes `make` (variable query and `make -n`), which can execute `$(shell ...)` "
-    "expressions inside the Makefile."
+    "`--probe-make` invokes `make` (a variable query and optional `make -n -B`), which can "
+    "execute `$(shell ...)` expressions inside the Makefile."
 )
 
 
@@ -73,7 +75,7 @@ def probe_makefile(
     targets: Sequence[str] = (),
     timeout: float = 15.0,
 ) -> MakeProbeResult:
-    """Probe `makefile` using `make -n -B` and a temporary query makefile (GNU Make 3.81 safe)."""
+    """Probe `makefile` using Make's `$(info ...)` (no shell interpolation) and `make -n -B`."""
     result = MakeProbeResult(warnings=[PROBE_WARNING])
     make_bin = shutil.which("make")
     if not make_bin:
@@ -83,9 +85,11 @@ def probe_makefile(
     make_dir = makefile.resolve().parent
     with tempfile.TemporaryDirectory(prefix="xeda_make_probe_") as tmp_dir:
         query_mk = Path(tmp_dir) / "xeda_query.mk"
+        # Pure Make-side `$(info ...)` avoids shell quoting breaks on apostrophes/quotes/spaces.
         lines = [".PHONY: __xeda_dump_vars__", "__xeda_dump_vars__:"]
         for var in _QUERY_VARS:
-            lines.append(f"\t@printf '%s=%s\\n' '{var}' '$({var})'")
+            lines.append(f"\t@$(info {_VAR_PREFIX}{var}=$({var}))")
+        lines.append("\t@:")
         with replacing_file(query_mk, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
 
@@ -97,8 +101,9 @@ def probe_makefile(
             )
             if proc.returncode == 0:
                 for raw_line in (proc.stdout or "").splitlines():
-                    if "=" in raw_line:
-                        k, v = raw_line.split("=", 1)
+                    if raw_line.startswith(_VAR_PREFIX) and "=" in raw_line:
+                        rest = raw_line[len(_VAR_PREFIX) :]
+                        k, v = rest.split("=", 1)
                         if v.strip():
                             result.variables[k.strip()] = v.strip()
             else:
@@ -115,7 +120,13 @@ def probe_makefile(
                     cwd=make_dir,
                     timeout=timeout,
                 )
-                if proc2.stdout:
+                if proc2.returncode != 0:
+                    err_line = next(
+                        (ln.strip() for ln in (proc2.stderr or "").splitlines() if ln.strip()),
+                        f"exit status {proc2.returncode}",
+                    )
+                    result.warnings.append(f"`make -n -B {' '.join(targets)}` failed: {err_line}")
+                elif proc2.stdout:
                     result.dry_run_lines = [
                         ln.strip() for ln in proc2.stdout.splitlines() if ln.strip()
                     ]

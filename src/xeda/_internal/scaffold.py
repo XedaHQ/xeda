@@ -9,7 +9,9 @@ Imports only `click` at module import time so CLI startup stays fast.
 from __future__ import annotations
 
 import difflib
+import keyword
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,13 +29,244 @@ TB_CHOICES = ("auto", "hdl", "cocotb", "bsc", "none")
 
 _HDL_SUFFIXES = frozenset({".sv", ".v", ".vhd", ".vhdl", ".bsv", ".bs"})
 
+_SV_RESERVED = frozenset(
+    {
+        "always",
+        "always_comb",
+        "always_ff",
+        "always_latch",
+        "and",
+        "assign",
+        "automatic",
+        "begin",
+        "bit",
+        "buf",
+        "byte",
+        "case",
+        "casex",
+        "casez",
+        "class",
+        "clocking",
+        "const",
+        "default",
+        "do",
+        "edge",
+        "else",
+        "end",
+        "endcase",
+        "endfunction",
+        "endgenerate",
+        "endmodule",
+        "endpackage",
+        "endtask",
+        "enum",
+        "event",
+        "export",
+        "extern",
+        "final",
+        "for",
+        "forever",
+        "fork",
+        "function",
+        "generate",
+        "genvar",
+        "if",
+        "iff",
+        "import",
+        "initial",
+        "inout",
+        "input",
+        "int",
+        "integer",
+        "interface",
+        "join",
+        "localparam",
+        "logic",
+        "longint",
+        "macromodule",
+        "modport",
+        "module",
+        "nand",
+        "negedge",
+        "nor",
+        "not",
+        "or",
+        "output",
+        "package",
+        "packed",
+        "parameter",
+        "posedge",
+        "primitive",
+        "priority",
+        "program",
+        "property",
+        "reg",
+        "repeat",
+        "return",
+        "sequence",
+        "shortint",
+        "signed",
+        "static",
+        "string",
+        "struct",
+        "supply0",
+        "supply1",
+        "task",
+        "time",
+        "tri",
+        "typedef",
+        "union",
+        "unique",
+        "unique0",
+        "unsigned",
+        "var",
+        "virtual",
+        "void",
+        "wait",
+        "while",
+        "wire",
+        "xnor",
+        "xor",
+    }
+)
+_VHDL_RESERVED = frozenset(
+    {
+        "abs",
+        "access",
+        "after",
+        "alias",
+        "all",
+        "and",
+        "architecture",
+        "array",
+        "assert",
+        "assume",
+        "attribute",
+        "begin",
+        "block",
+        "body",
+        "buffer",
+        "bus",
+        "case",
+        "component",
+        "configuration",
+        "constant",
+        "context",
+        "cover",
+        "default",
+        "disconnect",
+        "downto",
+        "else",
+        "elsif",
+        "end",
+        "entity",
+        "exit",
+        "fairness",
+        "file",
+        "for",
+        "force",
+        "function",
+        "generate",
+        "generic",
+        "group",
+        "guarded",
+        "if",
+        "impure",
+        "in",
+        "inertial",
+        "inout",
+        "is",
+        "label",
+        "library",
+        "linkage",
+        "literal",
+        "loop",
+        "map",
+        "mod",
+        "nand",
+        "new",
+        "next",
+        "nor",
+        "not",
+        "null",
+        "of",
+        "on",
+        "open",
+        "or",
+        "others",
+        "out",
+        "package",
+        "parameter",
+        "port",
+        "postponed",
+        "procedure",
+        "process",
+        "property",
+        "protected",
+        "pure",
+        "range",
+        "record",
+        "register",
+        "reject",
+        "release",
+        "rem",
+        "report",
+        "restrict",
+        "return",
+        "rol",
+        "ror",
+        "select",
+        "sequence",
+        "severity",
+        "shared",
+        "signal",
+        "sla",
+        "sll",
+        "sra",
+        "srl",
+        "subtype",
+        "then",
+        "to",
+        "transport",
+        "type",
+        "unaffected",
+        "units",
+        "until",
+        "use",
+        "variable",
+        "vmode",
+        "vprop",
+        "vunit",
+        "wait",
+        "when",
+        "while",
+        "with",
+        "xnor",
+        "xor",
+    }
+)
+_TEMPLATE_IDENTS = frozenset(
+    {"rst", "en", "count", "done", "r_count", "width", "g_width", "dut", "rtl", "sim"}
+)
 
-def _sanitize_name(raw: str) -> str:
+
+def _reserved_for_lang(lang: str) -> frozenset[str]:
+    if lang == "vhdl":
+        return _VHDL_RESERVED
+    if lang in ("sv", "verilog"):
+        return _SV_RESERVED
+    return frozenset()
+
+
+def _sanitize_name(raw: str, lang: str = "sv") -> str:
     """Convert a directory or project name into a valid Xeda design name and HDL identifier."""
-    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw.strip()).strip("_")
+    cleaned = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_]+", "_", raw.strip())).strip("_")
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"design_{cleaned}" if cleaned else "design"
-    return cleaned.lower()
+    lowered = cleaned.lower()
+    if lowered in _reserved_for_lang(lang) or lowered in _TEMPLATE_IDENTS:
+        lowered = f"design_{lowered}"
+    return lowered
 
 
 def _pascal_name(name: str) -> str:
@@ -212,7 +445,9 @@ def _starter_vhdl_tb(name: str, clk: str) -> tuple[str, str]:
 
 
 def _starter_cocotb(name: str, clk: str) -> tuple[str, str]:
-    clk_ref = f"dut.{clk}" if clk.isidentifier() else f"dut[{clk!r}]"
+    clk_ref = (
+        f"dut.{clk}" if (clk.isidentifier() and not keyword.iskeyword(clk)) else f"dut[{clk!r}]"
+    )
     py = (
         f"import cocotb\n"
         f"from cocotb.clock import Clock\n"
@@ -391,7 +626,7 @@ def plan_scaffold(
     """Build the in-memory file map for a new Xeda design or project."""
     board_data = _validate_board_and_platform(board, platform)
     root = target_dir.resolve()
-    design_name = _sanitize_name(name or root.name)
+    design_name = _sanitize_name(name or root.name, lang)
     tb_kind = _resolve_tb_kind(lang, tb)
     clk_port, clk_constraint = _parse_clock_spec(clock, lang)
 
@@ -407,6 +642,22 @@ def plan_scaffold(
             f"Custom clock port {clk_port!r} is not supported for Bluespec starter templates "
             "(`bsc` generates `CLK`); use `--clock CLK:<period_or_freq>`."
         )
+    if lang not in ("bsv", "bh"):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", clk_port):
+            raise click.ClickException(f"Clock port {clk_port!r} is not a valid HDL identifier.")
+        if lang == "vhdl" and ("__" in clk_port or clk_port.endswith("_")):
+            raise click.ClickException(
+                f"Clock port {clk_port!r} is not a valid VHDL basic identifier."
+            )
+        clk_lower = clk_port.lower()
+        if clk_lower in _reserved_for_lang(lang):
+            raise click.ClickException(
+                f"Clock port {clk_port!r} is a reserved {lang.upper()} keyword."
+            )
+        if clk_lower in _TEMPLATE_IDENTS or clk_lower in {design_name, f"tb_{design_name}"}:
+            raise click.ClickException(
+                f"Clock port {clk_port!r} collides with a starter template identifier."
+            )
     if lang not in ("bsv", "bh") and tb_kind == "bsc":
         raise click.ClickException("`--tb bsc` is only valid with `--lang bsv` or `--lang bh`.")
 
@@ -467,16 +718,16 @@ def plan_scaffold(
         sim_flow = "bsc_sim" if tb_kind == "bsc" else "verilator"
 
     yaml_lines = [
-        f"name: {design_name}",
-        f"description: Starter {lang.upper()} design created by xeda.",
+        f'name: "{design_name}"',
+        f'description: "Starter {lang.upper()} design created by xeda."',
     ]
     if lang == "vhdl":
         yaml_lines.append("language.vhdl.standard: 2008")
     yaml_lines += [
         "rtl:",
         f'  sources: ["{rtl_rel}"]',
-        f"  top: {rtl_top}",
-        f"  clock.port: {clk_port}",
+        f'  top: "{rtl_top}"',
+        f'  clock.port: "{clk_port}"',
     ]
     if tb_sources:
         yaml_lines += [
@@ -484,7 +735,7 @@ def plan_scaffold(
             f'  sources: ["{tb_sources[0]}"]',
         ]
         if tb_top:
-            yaml_lines.append(f"  top: {tb_top}")
+            yaml_lines.append(f'  top: "{tb_top}"')
 
     flow_lines: list[str] = []
     if lang in ("sv", "verilog") and tb_kind == "hdl":
@@ -524,7 +775,7 @@ def plan_scaffold(
     if project:
         proj_lines = [
             "designs:",
-            f"  - {{file: {design_yaml_rel}}}",
+            f'  - {{file: "{design_yaml_rel}"}}',
         ]
         if flow_lines:
             proj_lines.append("flows:")
@@ -673,6 +924,7 @@ def _scaffold_options(func: Any) -> Any:
 def _execute_scaffold(
     *,
     target_dir: Path,
+    explicit_dir: bool = True,
     mode: Literal["new", "init"],
     name: Optional[str],
     lang: str,
@@ -734,6 +986,34 @@ def _execute_scaffold(
         sys.exit(2)
 
     skill_files: list[str] = []
+    if with_skill:
+        from .agent_skill import SKILL_NAME, default_skill_dir, install_skill, skill_source_dir
+
+        skill_target = default_skill_dir(plan.root) / SKILL_NAME
+        planned_skill_rels: list[str] = [str((skill_target / "SKILL.md").relative_to(plan.root))]
+        with skill_source_dir() as src_dir:
+            for ref in sorted((src_dir / "references").glob("*.md")):
+                planned_skill_rels.append(
+                    str((skill_target / "references" / ref.name).relative_to(plan.root))
+                )
+        flows_ref = str((skill_target / "references" / "flows.md").relative_to(plan.root))
+        if flows_ref not in planned_skill_rels:
+            planned_skill_rels.append(flows_ref)
+        planned_skill_rels.sort()
+
+        if not force and not dry_run and skill_target.exists():
+            msg = (
+                f"Refusing to overwrite existing skill directory {skill_target}. "
+                "Pass --force to overwrite."
+            )
+            if json_flag:
+                emit_structured(failure_document("path_exists", msg), "json")
+            else:
+                click.echo(f"Error: {msg}", err=True)
+            sys.exit(1)
+        if dry_run:
+            skill_files = planned_skill_rels
+
     if not dry_run:
         try:
             write_scaffold(plan, force=force)
@@ -746,7 +1026,14 @@ def _execute_scaffold(
         if with_skill:
             from .agent_skill import default_skill_dir, install_skill
 
-            installed = install_skill(default_skill_dir(plan.root), force=force)
+            try:
+                installed = install_skill(default_skill_dir(plan.root), force=force)
+            except OSError as exc:
+                if json_flag:
+                    emit_structured(failure_document("io_error", str(exc)), "json")
+                else:
+                    click.echo(f"Error: {exc}", err=True)
+                sys.exit(1)
             skill_files = [str(p.relative_to(plan.root)) for p in installed]
 
     doc = {**plan.to_dict(), "dry_run": dry_run, "skill_files": skill_files}
@@ -761,8 +1048,8 @@ def _execute_scaffold(
     for rel in skill_files:
         click.echo(f"  {rel}")
     click.echo("Next steps:")
-    if mode == "new":
-        click.echo(f"  cd {target_dir}")
+    if mode == "new" or (explicit_dir and str(target_dir) not in (".", "")):
+        click.echo(f"  cd {shlex.quote(str(target_dir))}")
     for cmd in plan.next_commands:
         click.echo(f"  {cmd}")
 
@@ -846,6 +1133,7 @@ def add_scaffold_commands(
         target = directory if directory is not None else Path.cwd()
         _execute_scaffold(
             target_dir=target,
+            explicit_dir=directory is not None,
             mode="init",
             name=name,
             lang=lang,

@@ -16,8 +16,47 @@ _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
 def _strip_block_comments(text: str) -> str:
-    """Replace `/* ... */` comments with spaces while preserving every newline."""
-    return _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n") or " ", text)
+    """Replace `/* ... */` comments outside quotes with spaces while preserving every newline."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    in_block = False
+    escaped = False
+    idx = 0
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if in_block:
+            if ch == "*" and idx + 1 < n and text[idx + 1] == "/":
+                in_block = False
+                out.append(" ")
+                idx += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+            idx += 1
+            continue
+        if escaped:
+            escaped = False
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_single if False else not in_double
+        elif not in_single and not in_double and ch == "/" and idx + 1 < n and text[idx + 1] == "*":
+            in_block = True
+            idx += 2
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
 
 
 def _strip_line_comment(line: str) -> str:
@@ -49,6 +88,7 @@ class FilelistInfo:
     files: list[Path] = field(default_factory=list)
     incdirs: list[Path] = field(default_factory=list)
     libdirs: list[Path] = field(default_factory=list)
+    included_filelists: list[Path] = field(default_factory=list)
     defines: dict[str, str | bool] = field(default_factory=dict)
     provenance: list[Provenance] = field(default_factory=list)
     unresolved: list[UnresolvedItem] = field(default_factory=list)
@@ -90,19 +130,33 @@ def parse_filelist(
     *,
     base_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
-    _visited: set[tuple[Path, Path]] | None = None,
+    _active: set[tuple[Path, Path]] | None = None,
 ) -> FilelistInfo:
     """Parse a `.f` / `.flist` / `.vc` file without executing anything."""
     info = FilelistInfo()
     resolved = path.resolve()
     root = (base_dir or resolved.parent).resolve()
     env_map = os.environ if env is None else env
-    visited = _visited if _visited is not None else set()
+    active = _active if _active is not None else set()
     key = (resolved, root)
-    if key in visited or not resolved.is_file():
+    if key in active or not resolved.is_file():
         return info
-    visited.add(key)
+    active.add(key)
 
+    try:
+        return _parse_filelist_body(resolved, root=root, env_map=env_map, active=active, info=info)
+    finally:
+        active.discard(key)
+
+
+def _parse_filelist_body(
+    resolved: Path,
+    *,
+    root: Path,
+    env_map: Mapping[str, str],
+    active: set[tuple[Path, Path]],
+    info: FilelistInfo,
+) -> FilelistInfo:
     raw = resolved.read_text(encoding="utf-8", errors="replace")
     raw = _strip_block_comments(raw)
 
@@ -249,12 +303,17 @@ def parse_filelist(
                             )
                         )
                         continue
+                    if nested_path not in info.included_filelists:
+                        info.included_filelists.append(nested_path)
                     sub = parse_filelist(
                         nested_path,
                         base_dir=nested_path.parent if tok == "-F" else root,
                         env=env_map,
-                        _visited=visited,
+                        _active=active,
                     )
+                    for nf in sub.included_filelists:
+                        if nf not in info.included_filelists:
+                            info.included_filelists.append(nf)
                     for f in sub.files:
                         if f not in info.files:
                             info.files.append(f)
@@ -282,8 +341,19 @@ def parse_filelist(
                     p = (root / expanded).resolve()
                     if tok == "-y" and p not in info.libdirs:
                         info.libdirs.append(p)
-                    elif tok == "-v" and p not in info.files:
-                        info.files.append(p)
+                    elif tok == "-v":
+                        if not p.is_file():
+                            info.unresolved.append(
+                                UnresolvedItem(
+                                    kind="source",
+                                    name=expanded,
+                                    reason=f"Source file `{expanded}` listed via `-v` in {resolved.name} does not exist.",
+                                    source=str(resolved),
+                                    line=line_no,
+                                )
+                            )
+                        elif p not in info.files:
+                            info.files.append(p)
                 continue
 
             if tok.startswith("-") or tok.startswith("+"):

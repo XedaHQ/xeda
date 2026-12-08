@@ -195,9 +195,12 @@ def _expand_expr(
             if head in variables:
                 mv = variables[head]
                 changed = True
-                if not mv.known:
-                    unresolved.extend(mv.unresolved_refs or (head,))
-                return mv.expanded
+                if mv.immediate:
+                    if not mv.known:
+                        unresolved.extend(mv.unresolved_refs or (head,))
+                    return mv.expanded
+                # Recursive (`=`) variables expand their raw definition at the point of use.
+                return mv.raw
             if head in env:
                 changed = True
                 return env[head]
@@ -220,27 +223,61 @@ def _parse_makefile_file(
     variables: dict[str, MakeVar],
     env: Mapping[str, str],
     info: StaticMakeInfo,
-    visited: set[Path],
+    active_includes: set[Path],
     depth: int = 0,
 ) -> None:
     resolved = makefile.resolve()
-    if depth > 8 or resolved in visited or not resolved.is_file():
+    if depth > 8 or resolved in active_includes or not resolved.is_file():
         return
-    visited.add(resolved)
-    if resolved != info.makefile:
+    active_includes.add(resolved)
+    if resolved != info.makefile and resolved not in info.included_files:
         info.included_files.append(resolved)
 
+    try:
+        _parse_makefile_body(
+            resolved,
+            curdir=curdir,
+            variables=variables,
+            env=env,
+            info=info,
+            active_includes=active_includes,
+            depth=depth,
+        )
+    finally:
+        active_includes.discard(resolved)
+
+
+def _has_unsupported_func(unres: list[str]) -> str | None:
+    for item in unres:
+        if item.startswith("$("):
+            return item
+    return None
+
+
+def _parse_makefile_body(
+    resolved: Path,
+    *,
+    curdir: Path,
+    variables: dict[str, MakeVar],
+    env: Mapping[str, str],
+    info: StaticMakeInfo,
+    active_includes: set[Path],
+    depth: int,
+) -> None:
     text = resolved.read_text(encoding="utf-8", errors="replace")
     # Stack of `(any_branch_matched_so_far, current_branch_active)`.
     cond_stack: list[tuple[bool, bool]] = []
 
-    def _eval_cond(line_text: str) -> tuple[bool, bool] | None:
+    def _eval_cond(line_text: str, line_no: int) -> tuple[bool, bool | None] | None:
         m_ifdef = _COND_IFDEF_RE.match(line_text)
         if m_ifdef:
             is_else = line_text.startswith("else")
             kw, var_name = m_ifdef.group(1), m_ifdef.group(2)
             if var_name in variables:
-                defined = bool(variables[var_name].expanded.strip())
+                mv = variables[var_name]
+                # GNU Make `ifdef` checks whether the stored variable value is non-empty
+                # (already expanded for `:=`, unexpanded raw text for `=`).
+                defined = bool((mv.expanded if mv.immediate else mv.raw).strip())
             else:
                 defined = bool(env.get(var_name))
             return is_else, (defined if kw == "ifdef" else not defined)
@@ -250,9 +287,20 @@ def _parse_makefile_file(
             kw, body = m_ifeq.group(1), m_ifeq.group(2)
             if "," in body:
                 lhs, rhs = body.split(",", 1)
-                lhs_e, _ = _expand_expr(lhs.strip(), variables, env, curdir=curdir)
-                rhs_e, _ = _expand_expr(rhs.strip(), variables, env, curdir=curdir)
-                # Unset variables expand to empty string in GNU Make comparisons.
+                lhs_e, u_l = _expand_expr(lhs.strip(), variables, env, curdir=curdir)
+                rhs_e, u_r = _expand_expr(rhs.strip(), variables, env, curdir=curdir)
+                bad_fn = _has_unsupported_func(u_l + u_r)
+                if bad_fn is not None:
+                    info.unresolved.append(
+                        UnresolvedItem(
+                            kind="make_cond",
+                            name=bad_fn,
+                            reason=f"Makefile conditional depends on unsupported function `{bad_fn}`; try `--probe-make`.",
+                            source=str(resolved),
+                            line=line_no,
+                        )
+                    )
+                    return is_else, None
                 lhs_clean = _VAR_REF_RE.sub("", lhs_e).strip().strip("'\"")
                 rhs_clean = _VAR_REF_RE.sub("", rhs_e).strip().strip("'\"")
                 eq = lhs_clean == rhs_clean
@@ -264,8 +312,20 @@ def _parse_makefile_file(
             kw = m_ifeq_q.group(1)
             lhs = m_ifeq_q.group(2) if m_ifeq_q.group(2) is not None else (m_ifeq_q.group(3) or "")
             rhs = m_ifeq_q.group(4) if m_ifeq_q.group(4) is not None else (m_ifeq_q.group(5) or "")
-            lhs_e, _ = _expand_expr(lhs, variables, env, curdir=curdir)
-            rhs_e, _ = _expand_expr(rhs, variables, env, curdir=curdir)
+            lhs_e, u_l = _expand_expr(lhs, variables, env, curdir=curdir)
+            rhs_e, u_r = _expand_expr(rhs, variables, env, curdir=curdir)
+            bad_fn = _has_unsupported_func(u_l + u_r)
+            if bad_fn is not None:
+                info.unresolved.append(
+                    UnresolvedItem(
+                        kind="make_cond",
+                        name=bad_fn,
+                        reason=f"Makefile conditional depends on unsupported function `{bad_fn}`; try `--probe-make`.",
+                        source=str(resolved),
+                        line=line_no,
+                    )
+                )
+                return is_else, None
             eq = _VAR_REF_RE.sub("", lhs_e) == _VAR_REF_RE.sub("", rhs_e)
             return is_else, (eq if kw == "ifeq" else not eq)
         return None
@@ -283,10 +343,17 @@ def _parse_makefile_file(
                 if cond_stack:
                     cond_stack.pop()
                 continue
-            cond_res = _eval_cond(line)
+            cond_res = _eval_cond(line, line_no)
             if cond_res is not None:
                 is_else, cond_val = cond_res
-                if is_else:
+                if cond_val is None:
+                    # Unknown conditional: suppress both branches (`matched_before=True, active=False`).
+                    if is_else:
+                        if cond_stack:
+                            cond_stack[-1] = (True, False)
+                    else:
+                        cond_stack.append((True, False))
+                elif is_else:
                     if cond_stack:
                         matched_before, _ = cond_stack[-1]
                         now_active = (not matched_before) and cond_val
@@ -327,7 +394,7 @@ def _parse_makefile_file(
                         variables=variables,
                         env=env,
                         info=info,
-                        visited=visited,
+                        active_includes=active_includes,
                         depth=depth + 1,
                     )
                 elif not optional:
@@ -465,7 +532,7 @@ def parse_makefile_static(
         variables=variables,
         env=env_map,
         info=info,
-        visited=set(),
+        active_includes=set(),
     )
 
     # Re-expand deferred (`=`) variables once all includes have been read (never `:=`/`::=`).
@@ -506,6 +573,8 @@ def parse_makefile_static(
     for var_name, mv in variables.items():
         if var_name.startswith("BSC_COMP_FLAG") or var_name in (
             "BSC_FLAGS",
+            "BSCFLAGS",
+            "BSVFLAGS",
             "BSC_COMPILATION_FLAGS",
         ):
             try:

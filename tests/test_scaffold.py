@@ -173,6 +173,29 @@ def test_unknown_board_and_platform_and_tb_combo(tmp_path: Path) -> None:
     assert res_bsv_clk.exit_code == 2
     assert "Custom clock port" in res_bsv_clk.output
 
+    res_collide_clk = runner.invoke(
+        cli, ["new", str(tmp_path / "f"), "--lang", "sv", "--clock", "rst:10ns"]
+    )
+    assert res_collide_clk.exit_code == 2
+    assert "collides" in res_collide_clk.output
+
+
+def test_with_skill_dry_run_and_atomic_collision_check(tmp_path: Path) -> None:
+    runner = CliRunner()
+    dry_dir = tmp_path / "dry_skill"
+    dry = runner.invoke(cli, ["new", str(dry_dir), "--with-skill", "--dry-run", "--json"])
+    assert dry.exit_code == 0, dry.output
+    assert ".claude/skills/xeda/SKILL.md" in json.loads(dry.stdout)["skill_files"]
+    assert not dry_dir.exists()
+
+    collide_dir = tmp_path / "collide_skill"
+    skill_md = collide_dir / ".claude" / "skills" / "xeda" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("existing\n", encoding="utf-8")
+    blocked = runner.invoke(cli, ["init", str(collide_dir), "--with-skill"])
+    assert blocked.exit_code != 0
+    assert not (collide_dir / "collide_skill.yaml").exists()
+
 
 def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> None:
     plan = plan_scaffold(tmp_path / "123-weird name!", lang="bsv")
@@ -183,6 +206,11 @@ def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> N
     asic = plan_scaffold(tmp_path / "my-asic", lang="sv", tb="none", platform="nangate45")
     assert asic.name == "my_asic"
     assert any("xeda run yosys " in cmd for cmd in asic.next_commands)
+
+    kw_sv = plan_scaffold(tmp_path / "module", lang="verilog")
+    assert kw_sv.name == "design_module"
+    vhdl_dbl = plan_scaffold(tmp_path / "a__b", lang="vhdl")
+    assert vhdl_dbl.name == "a_b"
 
 
 @pytest.mark.real_tool

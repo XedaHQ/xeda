@@ -12,7 +12,7 @@ files, and run fast linting.
 | Preview an import without writing files | `xeda import [DIR] [--project] --dry-run --json` |
 | Import a multi-design repo (hybrid layout) | `xeda import <dir> --project` |
 | Import into one inline `xedaproject.yaml` | `xeda import <dir> --project --single-file` |
-| Import one subfolder and register it | `xeda import <subdir> --register-in xedaproject.yaml` |
+| Import one subfolder and register it | `xeda import <subdir> --register-in xedaproject.yaml` (skips registration if the draft is incomplete) |
 | List all designs in a project | `xeda list-designs [--json]` |
 | Validate a design or project (no EDA tool) | `xeda validate [DESIGN] [--xedaproject FILE] [--all-targets] [--json]` |
 | Fast IDE-friendly HDL lint | `xeda lint [DESIGN] [--all-designs] [--tb] [--werror] [--json]` |
@@ -50,11 +50,14 @@ When `xeda import --dry-run --json` reports `unresolved` items or `incomplete: t
 4. For Bluespec designs where a synthesizable wrapper and `mkTop` live in the same `.bs` or `.bsv`
    file, place the full dependency closure in `rtl.sources` with that shared top file last, set
    `rtl.top` to the synthesizable wrapper, and set `tb.top` to `mkTop` with empty `tb.sources`.
-5. Hybrid imports comment out incomplete drafts in `xedaproject.yaml`. After fixing an incomplete
-   draft, uncomment its `- {file: ...}` entry in `xedaproject.yaml` (or validate and lint the
-   standalone draft file directly).
-6. Run `xeda validate --all-targets --json` and `xeda lint --all-designs --json` from `<dir>` (or
-   pass `--xedaproject <dir>/xedaproject.yaml`, or `<design.yaml>` for a standalone import), then
-   run a quick simulation (for example, `xeda run bsc_sim --design-name <name> [--target <t>]`,
+5. Hybrid imports comment out incomplete drafts in `xedaproject.yaml`, and `--register-in` skips
+   incomplete drafts until repaired. After fixing an incomplete draft, uncomment or add its
+   `- {file: ...}` entry in `xedaproject.yaml` (or validate and lint the standalone draft file
+   directly).
+6. For a multi-design project, run `xeda validate --all-targets --json` and
+   `xeda lint --all-designs --json` from `<dir>` (or pass `--xedaproject <dir>/xedaproject.yaml`).
+   For a standalone design file, run `xeda validate <design.yaml> --all-targets --json` and
+   `xeda lint <design.yaml> --json`. Then run a quick simulation (for example,
+   `xeda run bsc_sim --design-name <name> [--target <t>]`, `xeda run bsc_sim <design.yaml>`,
    `xeda run verilator <design.yaml>`, or `xeda run ghdl_sim <design.yaml>`) to confirm the
    imported configuration.

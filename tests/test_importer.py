@@ -268,6 +268,90 @@ def test_probe_make_requires_flag_and_warns(tmp_path: Path) -> None:
         pytest.skip("make not installed")
     ok = runner.invoke(cli, ["import", str(tmp_path), "--probe-make", "--dry-run", "--json"])
     assert ok.exit_code == 0, ok.output
-    doc = json.loads(ok.output)
+    assert "$(shell" in ok.stderr
+    doc = json.loads(ok.stdout)
     assert doc["probe_used"] is True
     assert any("$(shell" in w for w in doc["warnings"])
+
+
+def test_incdir_nested_filelist_y_lib_and_yaml_special_names(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "leaf.sv").write_text("module leaf(input logic clk); endmodule\n", encoding="utf-8")
+    (lib / "mid.sv").write_text(
+        "module mid(input logic clk); leaf u_leaf(.clk(clk)); endmodule\n", encoding="utf-8"
+    )
+    sub = tmp_path / "sub"
+    (sub / "inc").mkdir(parents=True)
+    (sub / "top.sv").write_text(
+        "module top #(parameter int P = 1) (input logic clk);\n"
+        '  if (P < 0) $fatal(1, "bad P");\n'
+        "  mid u_mid(.clk(clk));\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    (sub / "inner.f").write_text("+incdir+inc\ntop.sv\n", encoding="utf-8")
+    (tmp_path / "files.f").write_text("-y lib\n-F sub/inner.f\n+define+true=1\n", encoding="utf-8")
+
+    report = analyze_path(tmp_path, name="true")
+    cand = report.candidates[0]
+    assert not cand.incomplete, cand.unresolved
+    assert cand.rtl_top == "top"
+    assert cand.rtl_clock_port == "clk"
+    assert set(cand.rtl_sources) == {"sub/top.sv", "lib/mid.sv", "lib/leaf.sv"}
+
+    emitted = emit_import(report)
+    assert not emitted.validation_errors
+    loaded = Design.load(tmp_path / "true.yaml")
+    assert loaded.name == "true"
+    assert tuple(loaded.flows["verilator"]["include_dirs"]) == ("sub/inc",)
+
+
+def test_makefile_recursive_point_of_use_and_missing_vhdl_unit(tmp_path: Path) -> None:
+    mk_dir = tmp_path / "mk"
+    mk_dir.mkdir()
+    (mk_dir / "Makefile").write_text(
+        "F = old.bsv\nS = $(F)\nF = new.bsv\nTOPFILE := $(S)\n",
+        encoding="utf-8",
+    )
+    info = parse_makefile_static(mk_dir / "Makefile", env={})
+    assert info.bsc_top_file == "new.bsv"
+
+    vhdl_dir = tmp_path / "vhdl_missing"
+    vhdl_dir.mkdir()
+    (vhdl_dir / "top.vhdl").write_text(
+        "use work.missing_pkg.all;\nentity top is end entity;\n",
+        encoding="utf-8",
+    )
+    vrep = analyze_path(vhdl_dir)
+    assert vrep.candidates[0].incomplete is True
+    assert any(
+        u.kind == "vhdl_unit" and u.name == "missing_pkg" for u in vrep.candidates[0].unresolved
+    )
+
+
+def test_root_makefile_with_src_and_independent_bsv_ifdefs(tmp_path: Path) -> None:
+    proj = tmp_path / "single_proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "Makefile").write_text(
+        "EMPTY :=\nA := $(EMPTY)\nifdef A\nBSCFLAGS = -D BAD\nelse\nBSCFLAGS = -D STAGE1\nendif\n",
+        encoding="utf-8",
+    )
+    (proj / "src" / "Top.bsv").write_text(
+        "package Top;\n"
+        "#ifdef STAGE1\n"
+        "typedef 1 T1;\n"
+        "#endif\n"
+        "#ifdef STAGE2\n"
+        "typedef 2 T2;\n"
+        "#endif\n"
+        "(* synthesize *)\n"
+        "module mkTop (Empty);\n"
+        "endmodule\n"
+        "endpackage\n",
+        encoding="utf-8",
+    )
+    rep = analyze_path(proj)
+    assert len(rep.candidates) == 1
+    assert rep.candidates[0].targets == {}
+    assert rep.candidates[0].rtl_defines == {"STAGE1": True}

@@ -101,9 +101,13 @@ def test_parse_verilator_slang_ghdl_nvc_diagnostics(tmp_path: Path) -> None:
     vhdl = tmp_path / "rtl" / "adder.vhdl"
     vhdl.write_text("", encoding="utf-8")
     g_diags, _ = parse_ghdl_diagnostics(
-        f"{vhdl}:11:3:error: ';' is expected\n", base_dir=tmp_path, cwd=tmp_path
+        f"{vhdl}:11:3:error: ';' is expected\n{vhdl}:12:5: identifier expected\n",
+        base_dir=tmp_path,
+        cwd=tmp_path,
     )
-    assert len(g_diags) == 1 and g_diags[0].path == "rtl/adder.vhdl" and g_diags[0].line == 11
+    assert len(g_diags) == 2
+    assert g_diags[0].path == "rtl/adder.vhdl" and g_diags[0].line == 11
+    assert g_diags[1].severity == "error" and g_diags[1].line == 12
 
     n_diags, _ = parse_nvc_diagnostics(
         f"** Error: no visible declaration for foo\n    > {vhdl}:15\n",
@@ -111,6 +115,27 @@ def test_parse_verilator_slang_ghdl_nvc_diagnostics(tmp_path: Path) -> None:
         cwd=tmp_path,
     )
     assert len(n_diags) == 1 and n_diags[0].path == "rtl/adder.vhdl" and n_diags[0].line == 15
+
+
+def test_lint_empty_project_and_nvc_vhdl87_refused(tmp_path: Path) -> None:
+    proj = tmp_path / "xedaproject.yaml"
+    proj.write_text("designs: []\n", encoding="utf-8")
+    runner = CliRunner()
+    empty = runner.invoke(cli, ["lint", "--xedaproject", str(proj), "--all-designs", "--json"])
+    assert empty.exit_code != 0
+    assert json.loads(empty.stdout)["error"]["code"] == "invalid_project"
+
+    src = tmp_path / "top.vhdl"
+    src.write_text("entity top is end entity;\n", encoding="utf-8")
+    des = tmp_path / "vhdl87.yaml"
+    des.write_text(
+        "name: vhdl87\nlanguage:\n  vhdl:\n    standard: '87'\nrtl:\n  sources:\n    - top.vhdl\n  top: top\n",
+        encoding="utf-8",
+    )
+    res87 = runner.invoke(cli, ["lint", str(des), "--tool", "nvc", "--json"])
+    assert res87.exit_code != 0
+    doc87 = json.loads(res87.stdout)
+    assert "VHDL-1987" in doc87["results"][0]["error"]
 
 
 @pytest.mark.real_tool

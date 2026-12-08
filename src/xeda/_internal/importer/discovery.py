@@ -146,6 +146,23 @@ def _discover_design_dirs(
                     for sub in ("src", "rtl", "tb")
                 ):
                     return True
+                if child.name.lower() not in (
+                    "src",
+                    "rtl",
+                    "tb",
+                    "test",
+                    "tests",
+                    "sim",
+                    "hdl",
+                    "inc",
+                    "resources",
+                    "common",
+                    "lib",
+                    "libs",
+                    "shared",
+                    "include",
+                ) and any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in child.iterdir()):
+                    return True
                 return False
 
             if not any(_child_has_design(d) for d in sub_dirs):
@@ -165,8 +182,16 @@ def _merge_filelists(
 ) -> FilelistInfo | None:
     if not paths:
         return None
-    merged = FilelistInfo()
+    # Pre-scan to find filelists included via `-f` / `-F` by sibling filelists so nested `-F`
+    # files are not reparsed against `base_dir`.
+    nested: set[Path] = set()
     for p in paths:
+        probe_sub = parse_filelist(p, base_dir=base_dir, env=env)
+        nested.update(probe_sub.included_filelists)
+    top_paths = [p for p in paths if p.resolve() not in nested] or list(paths)
+
+    merged = FilelistInfo()
+    for p in top_paths:
         sub = parse_filelist(p, base_dir=base_dir, env=env)
         for f in sub.files:
             if f not in merged.files:
@@ -199,28 +224,95 @@ def _analyze_single_dir(
     if makefile is not None:
         make_info = parse_makefile_static(makefile, env=env)
         if probe_make:
+            import shlex
+
+            from .makefile_static import _extract_bsc_flags, _record_define
+
             probed = probe_makefile(makefile, targets=make_targets)
             warnings.extend(probed.warnings)
             pvars = probed.variables
-            if pvars.get("TOPFILE") and not make_info.bsc_top_file:
-                make_info.bsc_top_file = pvars["TOPFILE"]
-            if pvars.get("TOPMODULE") and not make_info.bsc_top_module:
-                make_info.bsc_top_module = pvars["TOPMODULE"]
-            if pvars.get("BSC_PATH"):
-                for entry in pvars["BSC_PATH"].split(":"):
-                    if entry and entry not in make_info.bsc_search_paths:
-                        make_info.bsc_search_paths.append(entry)
+            for tf_key in ("TOPFILE", "BSVFILE"):
+                if pvars.get(tf_key) and (
+                    not make_info.bsc_top_file
+                    or "$(" in make_info.bsc_top_file
+                    or "${" in make_info.bsc_top_file
+                ):
+                    make_info.bsc_top_file = pvars[tf_key]
+            for tm_key in ("TOPMODULE", "TOP_MODULE"):
+                if pvars.get(tm_key) and (
+                    not make_info.bsc_top_module
+                    or "$(" in make_info.bsc_top_module
+                    or "${" in make_info.bsc_top_module
+                ):
+                    make_info.bsc_top_module = pvars[tm_key]
+            for bp_key in ("BSC_PATH", "BSV_PATH"):
+                if pvars.get(bp_key):
+                    make_info.bsc_search_paths = [
+                        p for p in make_info.bsc_search_paths if "$(" not in p and "${" not in p
+                    ]
+                    for entry in pvars[bp_key].split(":"):
+                        if entry and entry not in make_info.bsc_search_paths:
+                            make_info.bsc_search_paths.append(entry)
             for src_key in ("VERILOG_SOURCES", "VHDL_SOURCES"):
                 if pvars.get(src_key):
                     for tok in pvars[src_key].split():
                         if tok and tok not in make_info.hdl_sources:
                             make_info.hdl_sources.append(tok)
-            if pvars.get("MODULE") and not make_info.cocotb_module:
+            if pvars.get("MODULE") and (
+                not make_info.cocotb_module or "$(" in make_info.cocotb_module
+            ):
                 make_info.cocotb_module = pvars["MODULE"]
-            if pvars.get("TOPLEVEL") and not make_info.cocotb_toplevel:
+            if pvars.get("TOPLEVEL") and (
+                not make_info.cocotb_toplevel or "$(" in make_info.cocotb_toplevel
+            ):
                 make_info.cocotb_toplevel = pvars["TOPLEVEL"]
-            # Drop static `make_var` unresolved entries that probing resolved to a concrete value.
-            resolved_names = {k for k, v in pvars.items() if v.strip()}
+            for line in probed.dry_run_lines:
+                try:
+                    toks = shlex.split(line)
+                except ValueError:
+                    toks = line.split()
+                if not toks:
+                    continue
+                cmd = Path(toks[0].lstrip("@-")).name
+                if cmd == "bsc":
+                    _extract_bsc_flags(toks[1:], make_info, makefile, 0)
+                elif cmd in ("verilator", "iverilog"):
+                    idx_t = 1
+                    while idx_t < len(toks):
+                        tok = toks[idx_t]
+                        idx_t += 1
+                        if tok == "-I" and idx_t < len(toks):
+                            make_info.include_dirs.append(toks[idx_t])
+                            idx_t += 1
+                        elif tok.startswith("-I") and len(tok) > 2:
+                            make_info.include_dirs.append(tok[2:])
+                        elif tok == "-D" and idx_t < len(toks):
+                            _record_define(
+                                make_info.defines, toks[idx_t], make_info.provenance, makefile, 0
+                            )
+                            idx_t += 1
+                        elif tok.startswith("-D") and len(tok) > 2:
+                            _record_define(
+                                make_info.defines, tok[2:], make_info.provenance, makefile, 0
+                            )
+                        elif tok.endswith((".sv", ".v")) and tok not in make_info.hdl_sources:
+                            make_info.hdl_sources.append(tok)
+            # Only clear `make_var` unresolved entries that no longer remain unexpanded in fields.
+            still_referenced_text = " ".join(
+                [
+                    make_info.bsc_top_file or "",
+                    make_info.bsc_top_module or "",
+                    *make_info.bsc_search_paths,
+                    *make_info.hdl_sources,
+                ]
+            )
+            resolved_names = {
+                k
+                for k, v in pvars.items()
+                if v.strip()
+                and f"$({k})" not in still_referenced_text
+                and f"${{{k}}}" not in still_referenced_text
+            }
             if resolved_names:
                 make_info.unresolved = [
                     u
@@ -267,6 +359,7 @@ def _analyze_single_dir(
             design_name=name,
             design_file=design_file,
             local_files=vhdl_files,
+            filelist=filelist,
             make_info=make_info,
             cocotb_files=cocotb_py,
         )
@@ -335,6 +428,8 @@ def analyze_path(
             rel_dir = Path(os.path.relpath(d, root)).as_posix()
             new_file = f"{new_name}.yaml" if rel_dir == "." else f"{rel_dir}/{new_name}.yaml"
             cand = ImportCandidate(**{**cand.__dict__, "name": new_name, "design_file": new_file})
+        if project_mode and not single_file and cand.design_file == "xedaproject.yaml":
+            cand = ImportCandidate(**{**cand.__dict__, "design_file": "xedaproject_design.yaml"})
         seen_names.add(cand.name)
         candidates.append(cand)
 

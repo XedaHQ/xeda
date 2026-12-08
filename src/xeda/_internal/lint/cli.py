@@ -146,6 +146,11 @@ def add_lint_command(
                 project = Project.load(project_path)
                 chosen_target: Any = UNSET if target is None else target
                 if all_designs:
+                    if not project.designs:
+                        raise ProjectError(
+                            f'Project "{project.path}" declares no designs.',
+                            code="invalid_project",
+                        )
                     for name in project.designs:
                         designs.append(project.design(name, target=chosen_target))
                 else:
@@ -159,9 +164,10 @@ def add_lint_command(
                 click.echo(f"Error: {exc}", err=True)
             sys.exit(2)
 
+        from ..remote.profile import config_directory
+
         local = None
-        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-        user_cfg = xdg / "xeda" / "config.yaml"
+        user_cfg = config_directory() / "config.yaml"
         proj_cfg = (
             project.path.with_name(f"{project.path.stem}.local.yaml")
             if project is not None
@@ -246,10 +252,15 @@ def add_lint_command(
                 )
                 for detail in diag.details[:3]:
                     click.echo(f"  {detail}")
+            if res.error and res.unparsed_output:
+                for raw_line in res.unparsed_output.splitlines()[:10]:
+                    click.echo(f"  {raw_line}", err=res.outcome == "failed")
+            err_tail = f" ({res.error})" if res.error else ""
             click.echo(
-                f"{label} ({res.tool}): {res.outcome} — "
+                f"{label} ({res.tool}): {res.outcome}{err_tail} — "
                 f"{res.error_count} error(s), {res.warning_count} warning(s) "
-                f"in {res.elapsed_s:.2f} s"
+                f"in {res.elapsed_s:.2f} s",
+                err=res.outcome == "failed",
             )
 
         if failed:

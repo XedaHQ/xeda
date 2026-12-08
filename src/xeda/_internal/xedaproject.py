@@ -81,10 +81,14 @@ def _read_project_file_entries(project_path: Path) -> list[tuple[Path, str]]:
     for item in designs:
         if not isinstance(item, dict) or "file" not in item or not isinstance(item["file"], str):
             continue
-        design_path = (root / item["file"]).resolve()
+        raw_file = item["file"]
+        try:
+            design_path = (root / raw_file).resolve()
+        except (OSError, ValueError):
+            continue
         # Derive the design name lightly: read `name` if it is a small YAML/TOML/JSON mapping,
-        # falling back to the file stem without `.xeda`.
-        stem = design_path.stem.removesuffix(".xeda")
+        # falling back to the written file stem without `.xeda`.
+        stem = Path(raw_file).stem.removesuffix(".xeda")
         name = stem
         if design_path.is_file():
             try:

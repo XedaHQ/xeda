@@ -18,32 +18,64 @@ _YAML_SPECIAL_RE = re.compile(
 )
 
 
+def _yaml_str(val: str) -> str:
+    """Always double-quote and escape `val` as a YAML 1.2 string scalar."""
+    escaped = (
+        val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+_YAML_INDICATOR_PREFIXES = frozenset("-?:,[]{}#&*!|>'\"%@`")
+
+
+def _needs_yaml_quoting(s: str, *, is_key: bool = False) -> bool:
+    if not s or s != s.strip():
+        return True
+    if _YAML_SPECIAL_RE.match(s) or s == "<<":
+        return True
+    digits = s[1:] if s.startswith(("+", "-")) else s
+    if len(digits) > 1 and digits.startswith("0") and digits[1:].isdigit():
+        return True
+    if s[0] in _YAML_INDICATOR_PREFIXES:
+        return True
+    special_chars = (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n", "\t")
+    if any(ch in s for ch in special_chars):
+        return True
+    if is_key and "." in s:
+        return True
+    return False
+
+
+def _yaml_key(key: str) -> str:
+    """Quote a YAML mapping key when it could parse as non-string or contains special syntax."""
+    return _yaml_str(key) if _needs_yaml_quoting(key, is_key=True) else key
+
+
 def _yaml_scalar(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, (int, float)):
         return str(val)
     s = str(val)
-    if (
-        not s
-        or s != s.strip()
-        or _YAML_SPECIAL_RE.match(s)
-        or any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n", "\t"))
-    ):
-        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    return s
+    return _yaml_str(s) if _needs_yaml_quoting(s) else s
 
 
 def _render_mapping(lines: list[str], data: dict[str, Any], indent: int) -> None:
     pad = " " * indent
-    for key, val in data.items():
+    for raw_key, val in data.items():
+        key = _yaml_key(str(raw_key))
         if isinstance(val, dict):
             if not val:
                 continue
             if len(val) == 1:
-                sub_k, sub_v = next(iter(val.items()))
-                if not isinstance(sub_v, (dict, list)):
+                sub_raw, sub_v = next(iter(val.items()))
+                sub_k = _yaml_key(str(sub_raw))
+                if (
+                    not isinstance(sub_v, (dict, list))
+                    and not key.startswith('"')
+                    and not sub_k.startswith('"')
+                ):
                     lines.append(f"{pad}{key}.{sub_k}: {_yaml_scalar(sub_v)}")
                     continue
             lines.append(f"{pad}{key}:")
@@ -73,11 +105,11 @@ def render_design_yaml(cand: ImportCandidate, *, include_header_comments: bool =
             for path, reason in cand.excluded_files:
                 lines.append(f"#   - {path}: {reason}")
 
-    lines.append(f"name: {cand.name}")
+    lines.append(f"name: {_yaml_scalar(cand.name)}")
     if cand.description:
-        lines.append(f"description: {_yaml_scalar(cand.description)}")
+        lines.append(f"description: {_yaml_str(cand.description)}")
     else:
-        lines.append(f"description: Imported {cand.language.upper()} design.")
+        lines.append(f"description: {_yaml_str(f'Imported {cand.language.upper()} design.')}")
 
     if cand.language_settings:
         _render_mapping(lines, {"language": cand.language_settings}, 0)
@@ -86,37 +118,44 @@ def render_design_yaml(cand: ImportCandidate, *, include_header_comments: bool =
     if cand.rtl_sources:
         lines.append("  sources:")
         for src in cand.rtl_sources:
-            lines.append(f'    - "{src}"')
+            lines.append(f"    - {_yaml_str(src)}")
     else:
         lines.append("  sources: []")
     if cand.rtl_top:
-        lines.append(f"  top: {cand.rtl_top}")
+        lines.append(f"  top: {_yaml_scalar(cand.rtl_top)}")
     if cand.rtl_defines:
         lines.append("  defines:")
         _render_mapping(lines, cand.rtl_defines, 4)
-    if cand.rtl_includes:
-        lines.append("  includes:")
-        for inc in cand.rtl_includes:
-            lines.append(f'    - "{inc}"')
     if cand.rtl_clock_port:
         note = "  # inferred" if cand.rtl_clock_inferred else ""
-        lines.append(f"  clock.port: {cand.rtl_clock_port}{note}")
+        lines.append(f"  clock.port: {_yaml_scalar(cand.rtl_clock_port)}{note}")
 
     if cand.tb_sources or cand.tb_top or cand.tb_defines:
         lines.append("tb:")
         if cand.tb_sources:
             lines.append("  sources:")
             for src in cand.tb_sources:
-                lines.append(f'    - "{src}"')
+                lines.append(f"    - {_yaml_str(src)}")
         if cand.tb_top:
-            lines.append(f"  top: {cand.tb_top}")
+            lines.append(f"  top: {_yaml_scalar(cand.tb_top)}")
         if cand.tb_defines:
             lines.append("  defines:")
             _render_mapping(lines, cand.tb_defines, 4)
 
-    if cand.flows:
+    flows_out: dict[str, dict[str, Any]] = {k: dict(v) for k, v in cand.flows.items()}
+    # Xeda declares SV/Verilog include directories on flow settings (`include_dirs`), not `rtl`.
+    if cand.rtl_includes and cand.language in ("sv", "verilog"):
+        inc_list = list(cand.rtl_includes)
+        for flow_name in ("verilator", "iverilog"):
+            existing_inc = list(flows_out.setdefault(flow_name, {}).get("include_dirs") or [])
+            for inc in inc_list:
+                if inc not in existing_inc:
+                    existing_inc.append(inc)
+            flows_out[flow_name]["include_dirs"] = existing_inc
+
+    if flows_out:
         lines.append("flows:")
-        _render_mapping(lines, cand.flows, 2)
+        _render_mapping(lines, flows_out, 2)
 
     if cand.targets:
         lines.append("targets:")
@@ -133,9 +172,9 @@ def _render_project_yaml_hybrid(report: ImportReport) -> str:
     for cand in report.candidates:
         if cand.incomplete:
             lines.append("  # Incomplete draft (unresolved external dependencies):")
-            lines.append(f"  # - {{file: {cand.design_file}}}")
+            lines.append(f"  # - {{file: {_yaml_str(cand.design_file)}}}")
         else:
-            lines.append(f"  - {{file: {cand.design_file}}}")
+            lines.append(f"  - {{file: {_yaml_str(cand.design_file)}}}")
     return "\n".join(lines) + "\n"
 
 
@@ -252,6 +291,11 @@ def emit_import(
         reg = register_in.resolve()
         if not reg.is_file():
             raise FileNotFoundError(f"Project file {reg} does not exist.")
+        planned_targets = {(report.root / rel).resolve() for rel in files}
+        if reg in planned_targets:
+            raise FileExistsError(
+                f"Generated design file {reg} would overwrite `--register-in` project file."
+            )
 
     written: list[Path] = []
     for rel, content in sorted(files.items()):
@@ -263,28 +307,44 @@ def emit_import(
 
     registered_path: Path | None = None
     if reg is not None:
+        from ..yaml_loader import load_yaml
+
         existing_text = reg.read_text(encoding="utf-8")
+        existing_files: set[Path] = set()
+        try:
+            parsed_reg = load_yaml(reg)
+            if isinstance(parsed_reg, dict) and isinstance(parsed_reg.get("designs"), list):
+                for item in parsed_reg["designs"]:
+                    if isinstance(item, dict) and isinstance(item.get("file"), str):
+                        existing_files.add((reg.parent / item["file"]).resolve())
+                    elif isinstance(item, str):
+                        existing_files.add((reg.parent / item).resolve())
+        except Exception:
+            pass
+
         additions: list[str] = []
+        ready_targets: list[tuple[str, Path]] = []
         for cand in report.candidates:
             if cand.incomplete:
                 continue
             cand_abs = (report.root / cand.design_file).resolve()
-            rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
-            entry = f"  - {{file: {rel_to_proj}}}"
-            if rel_to_proj not in existing_text:
-                additions.append(entry)
+            ready_targets.append((cand.name, cand_abs))
+            if cand_abs not in existing_files:
+                rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
+                additions.append(f"  - {{file: {_yaml_str(rel_to_proj)}}}")
         if additions:
             updated = _insert_into_designs_section(existing_text, additions)
             with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
                 fh.write(updated)
-        registered_path = reg
+        if ready_targets:
+            registered_path = reg
 
     # Validate generated files using Xeda's own loaders, including building every complete design.
     val_errors: list[str] = []
     from ..design import Design
     from ..project import Project
 
-    if "xedaproject.yaml" in files:
+    if report.project_mode:
         try:
             proj = Project.load(report.root / "xedaproject.yaml")
             for name in proj.designs:
@@ -306,7 +366,13 @@ def emit_import(
             try:
                 reg_proj = Project.load(registered_path)
                 for cand in report.candidates:
-                    if not cand.incomplete and cand.name in reg_proj.designs:
+                    if cand.incomplete:
+                        continue
+                    if cand.name not in reg_proj.designs:
+                        val_errors.append(
+                            f"{registered_path}: registered design {cand.name!r} missing from project"
+                        )
+                    else:
                         reg_proj.design(cand.name)
             except Exception as exc:
                 val_errors.append(f"{registered_path}: {exc}")
