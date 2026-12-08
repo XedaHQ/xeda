@@ -3,6 +3,7 @@
 import json
 import signal
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,14 +14,17 @@ import pytest
 from xeda import Design
 from xeda._internal.design import SourceType
 from xeda._internal.flow import FlowSettingsException
+from xeda._internal.run_dir import RunDirectoryError
+from xeda._internal.flow.sim_evidence import SimEvent
 from xeda._internal.flow_runner import DefaultRunner, get_flow_class
 from xeda._internal.flows import Xezim
 from xeda._internal.flows.xezim import XezimTool, parse_xezim_log
+from xeda._internal.tool import ToolException
 from xeda._internal.units import Time
 
-from .tool_utils import HANG_GUARD, require_cocotb, require_xezim
+from .tool_utils import HANG_GUARD, require_cocotb, require_xezim, use_fake_tools
 
-BANNER = "=== xezim 0.11.4 ===\ngit e826641 (2026-10-31T02:47:36-07:00)\n"
+BANNER = "=== xezim 0.11.7 ===\ngit e826641 (2026-10-31T02:47:36-07:00)\n"
 TIMESCALES = (
     "=== module timescales (2 modules) ===\n"
     "  sub                          10ns / 1ns\n"
@@ -28,6 +32,7 @@ TIMESCALES = (
     "======================================\n"
 )
 FINISHED = "Simulation finished at time 15 ($finish called)\n"
+STOPPED = "Simulation stopped at time 15 ($stop called)\n"
 TIMESCALE = "`timescale 1ns/1ps\n"
 
 
@@ -175,6 +180,46 @@ def test_the_default_timeout_of_uvm_is_no_warning(tmp_path: Path) -> None:
     assert [event.kind for event in events] == ["finish"]
 
 
+def test_a_stop_is_an_error_with_a_stop_event(tmp_path: Path) -> None:
+    evidence = _evidence(tmp_path, TIMESCALES + STOPPED)
+    assert (evidence.ended_by, evidence.time, evidence.time_unit) == ("error", 15, "100ps")
+    assert [(event.kind, event.time, event.message) for event in evidence.events] == [
+        ("stop", 15, "$stop")
+    ]
+
+
+def test_a_stop_line_that_lacks_its_suffix_is_no_end(tmp_path: Path) -> None:
+    assert _evidence(tmp_path, "Simulation stopped at time 15\n") is None
+
+
+def test_a_fatal_error_of_the_tool_is_a_fatal_event(tmp_path: Path) -> None:
+    line = "[xezim][fatal] null object dereference: 'h' read through a null handle (t=0)\n"
+    evidence = _evidence(tmp_path, line + FINISHED)
+    assert evidence.ended_by == "fatal"
+    assert [(event.kind, event.message) for event in evidence.events[:1]] == [
+        ("fatal", "null object dereference: 'h' read through a null handle (t=0)")
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Error: cannot save '/no/dir/x.ckpt': No such file or directory (os error 2)\n",
+        "Error: cannot restart from 'x.ckpt': not a checkpoint of this design\n",
+    ],
+)
+def test_a_checkpoint_error_is_an_error(tmp_path: Path, line: str) -> None:
+    """The run exits with status 0 after it."""
+    event = _evidence(tmp_path, line + FINISHED).events[0]
+    assert (event.kind, event.message) == ("error", line[len("Error: ") :].strip())
+
+
+def test_an_unknown_option_is_no_event_of_the_log(tmp_path: Path) -> None:
+    """`check_results` rejects the run for it, so it is no event that `fail_severity` ranks."""
+    text = "Warning: unknown flag '--bogus' (ignored)\n" + TIMESCALES + FINISHED
+    assert _evidence(tmp_path, text).events == [SimEvent(kind="finish", time=15)]
+
+
 def test_a_fatal_event_decides_the_end(tmp_path: Path) -> None:
     evidence = _evidence(tmp_path, "** Fatal: boom\n   Time: 5  Scope: tb\n" + FINISHED)
     assert evidence.ended_by == "fatal"
@@ -238,6 +283,21 @@ def test_a_stop_time_that_is_no_positive_whole_nanosecond_is_refused(stop_time: 
         ("--sv2017", "`language.verilog.standard`"),
         ("-sv17compat", "`language.verilog.standard`"),
         ("+cover=sb", "`code_coverage`"),
+        ("-top", "`tb.top`"),
+        ("-seed=4", "`random_seed`"),
+        ("-svseed", "`random_seed`"),
+        ("--save-at=5ns", "`save_at`"),
+        ("--restore", "`restore`"),
+        ("--fst-scope=tb", "`fst_scope`"),
+        ("--fst-scope-file", "`fst_scope`"),
+        ("-fst_scope_file", "`fst_scope`"),
+        ("-fst-scope-file=f", "`fst_scope`"),
+        ("--wave-suppress", "`wave_suppress`"),
+        ("--wave-suppress-module=m", "`wave_suppress`"),
+        ("--wave-suppress-file", "`wave_suppress`"),
+        ("-wave_suppress_file", "`wave_suppress`"),
+        ("-xezim_env", "`XEZIM_\\*` variables"),
+        ("--xezim-env=f", "`XEZIM_\\*` variables"),
     ],
 )
 def test_an_option_of_the_flow_is_refused_in_the_flags(flag: str, setting: str) -> None:
@@ -260,6 +320,71 @@ def test_other_flags_pass() -> None:
 def test_a_refinement_needs_what_it_refines(values: Dict[str, Any], refined: str) -> None:
     with pytest.raises(FlowSettingsException, match=f"set `{refined}`"):
         Xezim.check_settings_supported(_settings(**values))
+
+
+@pytest.mark.parametrize(
+    "plusarg, message",
+    [
+        ("DEPTH=3", "does not start with"),
+        ("+seed=3", "`random_seed`"),
+        ("+seed", "`random_seed`"),
+    ],
+)
+def test_a_plusarg_that_is_none_is_refused(plusarg: str, message: str) -> None:
+    with pytest.raises(FlowSettingsException, match=message):
+        Xezim.check_settings_supported(_settings(plusargs=[plusarg]))
+
+
+def test_plusargs_pass() -> None:
+    Xezim.check_settings_supported(_settings(plusargs=["+DEPTH=3", "+VERBOSE"]))
+
+
+def test_a_wave_suppress_needs_a_waveform() -> None:
+    with pytest.raises(FlowSettingsException, match="set `fst` or `vcd`"):
+        Xezim.check_settings_supported(_settings(wave_suppress=["alu"]))
+    Xezim.check_settings_supported(_settings(wave_suppress=["alu"], fst=True))
+    Xezim.check_settings_supported(_settings(wave_suppress=["alu"], vcd=True))
+
+
+def test_a_save_time_that_is_no_whole_femtosecond_is_refused() -> None:
+    with pytest.raises(FlowSettingsException, match="whole number of femtoseconds"):
+        Xezim.check_settings_supported(_settings(save_at="0.5 fs"))
+
+
+@pytest.mark.parametrize("name", ["a.h", "a.v", "a"])
+def test_a_c_source_that_xezim_would_not_compile_is_refused(tmp_path: Path, name: str) -> None:
+    (tmp_path / "tb.sv").write_text("module tb; endmodule\n")
+    (tmp_path / name).write_text("")
+    design = Design(
+        name="d",
+        root=tmp_path,
+        rtl={"sources": [], "top": None},
+        tb={"sources": ["tb.sv", {"file": name, "type": "C"}], "top": "tb"},
+    )
+    with pytest.raises(FlowSettingsException, match=r"extensions \.c, \.C, \.cc, \.cpp"):
+        Xezim.check_design_supported(design, _settings())
+
+
+@pytest.mark.parametrize("name", ["a.c", "a.cc", "a.cpp", "a.cxx", "a.c++", "a.C"])
+def test_a_c_source_that_xezim_compiles_is_accepted(tmp_path: Path, name: str) -> None:
+    (tmp_path / "tb.sv").write_text("module tb; endmodule\n")
+    (tmp_path / name).write_text("")
+    design = Design(
+        name="d",
+        root=tmp_path,
+        rtl={"sources": [], "top": None},
+        tb={"sources": ["tb.sv", {"file": name, "type": "Cpp"}], "top": "tb"},
+    )
+    Xezim.check_design_supported(design, _settings())
+
+
+def test_the_flow_reads_c_and_cpp_sources() -> None:
+    assert {SourceType.C, SourceType.Cpp} <= get_flow_class("xezim").reads_sources
+
+
+def test_an_old_release_is_refused() -> None:
+    assert XezimTool.model_fields["minimum_version"].default == (0, 11, 7)
+    assert "$stop" in XezimTool.minimum_version_reason
 
 
 def _design(root: Path, top: str = "tb", **values: Any) -> Design:
@@ -321,11 +446,13 @@ def test_a_silent_finish_passes(tmp_path: Path) -> None:
 
 
 @pytest.mark.real_tool
-def test_a_stop_passes_because_xezim_reports_it_as_a_finish(tmp_path: Path) -> None:
-    """A known limitation, documented in the flow: this test shows when upstream changes it."""
+def test_a_stop_fails_and_says_why(tmp_path: Path) -> None:
     flow = _simulate(tmp_path, "module tb; initial #10 $stop; endmodule\n")
-    assert flow.succeeded
-    assert flow.results["sim.ended_by"] == "finish"
+    assert not flow.succeeded
+    assert flow.results["sim.ended_by"] == "error"
+    assert [e["kind"] for e in flow.results["sim.evidence"]["events"]] == ["stop"]
+    assert flow.results["error"]["code"] == "nonzero_exit"
+    assert "called `$stop`" in flow.results["error"]["message"]
 
 
 @pytest.mark.real_tool
@@ -485,8 +612,8 @@ def test_a_timeout_fails_although_the_tool_exits_with_status_0(tmp_path: Path) -
 
 @pytest.mark.real_tool
 @pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
-def test_the_tool_still_hides_a_signal_in_its_exit_status(tmp_path: Path, number: int) -> None:
-    """The reason for the check of the interruption line: exit 0, and a claim of `$finish`."""
+def test_a_signal_gives_the_exit_status_of_the_signal(tmp_path: Path, number: int) -> None:
+    """The closing line still claims `$finish`, so the interruption line stays the proof."""
     require_xezim()
     source = tmp_path / "tb.sv"
     source.write_text(
@@ -513,7 +640,7 @@ def test_the_tool_still_hides_a_signal_in_its_exit_status(tmp_path: Path, number
         process.send_signal(number)
         output = process.stdout.read()
         watchdog.cancel()
-    assert process.returncode == 0
+    assert process.returncode == 128 + number
     assert "interrupted at time" in output
     assert "($finish called)" in output
 
@@ -824,3 +951,448 @@ def test_cocotb_runs_on_its_stock_library(tmp_path: Path) -> None:
     assert flow is not None and flow.succeeded
     assert flow.results["cocotb.tests"] == 1
     assert (flow.run_path / "dump.fst").exists()
+
+
+def _fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str = "finish", **settings: Any):
+    """Run the fake xezim, which reports `state`, and return the flow and its command."""
+    use_fake_tools(monkeypatch)
+    monkeypatch.setenv("XEDA_FAKE_XEZIM_STATE", state)
+    root = tmp_path / "design"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "tb.sv").write_text("module tb; endmodule\n")
+    (root / "model.c").write_text("int one(void) { return 1; }\n")
+    design = Design(
+        name="d",
+        root=root,
+        rtl={"sources": [], "top": None},
+        tb={"sources": ["tb.sv", "model.c"], "top": "tb"},
+    )
+    runner = DefaultRunner(tmp_path / "runs", display_results=False)
+    flow = runner.run_flow(Xezim, design, settings)
+    assert flow is not None
+    invocations = flow.run_path / "fake_xezim.invocations"
+    command = json.loads(invocations.read_text().splitlines()[-1]) if invocations.exists() else []
+    return flow, command
+
+
+def test_the_sources_precede_the_plusargs_and_c_sources_reach_the_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow, command = _fake(tmp_path, monkeypatch, plusargs=["+DEPTH=3", "+VERBOSE"])
+    assert flow.succeeded
+    tail = command[command.index(str(tmp_path / "design" / "tb.sv")) :]
+    assert tail == [
+        str(tmp_path / "design" / "tb.sv"),
+        str(tmp_path / "design" / "model.c"),
+        "+DEPTH=3",
+        "+VERBOSE",
+    ]
+
+
+def test_the_cache_of_the_tool_is_in_the_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow, _ = _fake(tmp_path, monkeypatch)
+    cache = (flow.run_path / "fake_xezim.cache_dir").read_text()
+    assert Path(cache) == flow.run_path / "xezim_cache"
+
+
+def test_waveform_scopes_and_suppressions_reach_the_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, command = _fake(
+        tmp_path,
+        monkeypatch,
+        fst=True,
+        fst_scope=["tb.a", "tb.b"],
+        wave_suppress=["alu", "tb.a.u"],
+    )
+    pairs = list(zip(command, command[1:]))
+    assert [b for a, b in pairs if a == "--fst-scope"] == ["tb.a", "tb.b"]
+    assert [b for a, b in pairs if a == "--wave-suppress"] == ["alu", "tb.a.u"]
+
+
+def test_a_checkpoint_is_saved_and_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow, command = _fake(tmp_path, monkeypatch, save_at="2 ns")
+    assert command[command.index("--save-at") + 1] == "2000000fs,checkpoint.ckpt"
+    assert flow.succeeded
+    assert flow.artifacts["checkpoint"] == "checkpoint.ckpt"
+    assert (flow.run_path / "checkpoint.ckpt").exists()
+
+
+def test_a_run_that_ends_before_the_save_time_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow, _ = _fake(tmp_path, monkeypatch, save_at="9 ns")
+    assert not flow.succeeded
+    assert "checkpoint" not in flow.artifacts
+    assert "`save_at` is 9 ns, and xezim saved no checkpoint" in flow.results["error"]["message"]
+
+
+def test_a_checkpoint_is_restored_from_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "design").mkdir()
+    (tmp_path / "design" / "saved.ckpt").write_text("x")
+    flow, command = _fake(tmp_path, monkeypatch, restore="saved.ckpt")
+    assert flow.succeeded
+    assert command[command.index("--restore") + 1] == str(tmp_path / "design" / "saved.ckpt")
+
+
+@pytest.mark.parametrize(
+    "state, text",
+    [
+        ("stop", "called `$stop`"),
+        ("tool_fatal", "A fatal error ended the simulation: null object dereference"),
+    ],
+)
+def test_the_error_of_a_run_that_exits_with_status_1_says_the_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, text: str
+) -> None:
+    flow, _ = _fake(tmp_path, monkeypatch, state)
+    assert not flow.succeeded
+    error = flow.results["error"]
+    assert (error["code"], error["exit_status"]) == ("nonzero_exit", 1)
+    assert text in error["message"]
+
+
+@pytest.mark.parametrize(
+    "state, text",
+    [
+        ("save_error", "cannot save"),
+    ],
+)
+def test_a_run_with_a_silent_error_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, text: str
+) -> None:
+    flow, _ = _fake(tmp_path, monkeypatch, state, save_at="2 ns")
+    assert not flow.succeeded
+    assert text in flow.results["error"]["message"]
+
+
+@pytest.mark.parametrize("fail_severity", ["warning", "error", "fatal"])
+def test_a_misspelled_flag_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_severity: str
+) -> None:
+    """The option reaches the tool, and every `fail_severity` rejects the run."""
+    flow, command = _fake(
+        tmp_path, monkeypatch, "unknown_flag", xezim_flags=["--bogus"], fail_severity=fail_severity
+    )
+    assert "--bogus" in command
+    assert not flow.succeeded
+    message = flow.results["error"]["message"]
+    assert "'--bogus'" in message and "fix `xezim_flags`" in message
+
+
+def test_a_correct_run_with_the_unknown_flag_state_passes_without_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow, command = _fake(tmp_path, monkeypatch, "unknown_flag")
+    assert "--bogus" not in command
+    assert flow.succeeded
+
+
+def test_a_misspelled_flag_rejects_a_cocotb_run_that_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "design"
+    root.mkdir()
+    (root / "dut.sv").write_text("module dut; endmodule\n")
+    design = Design(
+        name="d",
+        root=root,
+        rtl={"sources": ["dut.sv"], "top": "dut"},
+        tb={"sources": [], "cocotb": True},
+    )
+    flow = Xezim(Xezim.Settings(), design, tmp_path)
+    flow.start_run()
+    (flow.run_path / "results.xml").write_text(
+        '<testsuites><testsuite name="t" tests="1"><testcase name="ok"/></testsuite></testsuites>'
+    )
+    (flow.run_path / "sim.log").write_text("Warning: unknown flag '--bogus' (ignored)\n" + FINISHED)
+    assert flow.check_results() is False
+    assert "fix `xezim_flags`" in (flow.rejection or "")
+
+
+def test_a_checkpoint_inside_the_run_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Xeda empties the run directory of the flow, so a checkpoint there would be lost."""
+    inside = tmp_path / "runs" / "d" / "xezim" / "old.ckpt"
+    inside.parent.mkdir(parents=True)
+    (tmp_path / "runs" / ".xeda-run-root").write_text("")
+    inside.write_text("a checkpoint\n")
+    with pytest.raises(RunDirectoryError, match=r"old\.ckpt lies in .*empties and rewrites"):
+        _fake(tmp_path, monkeypatch, restore=inside)
+
+
+def test_a_generated_c_declaration_without_a_suffix_plans(tmp_path: Path) -> None:
+    """The generator has not run, so a pattern names no file and has no suffix to check."""
+    (tmp_path / "gen.py").write_text("")
+    (tmp_path / "tb.sv").write_text("module tb; endmodule\n")
+    design = Design(
+        name="d",
+        root=tmp_path,
+        rtl={
+            "sources": [{"path": "gen/*", "type": "C"}],
+            "top": None,
+            "generator": {
+                "executable": sys.executable,
+                "args": ["gen.py"],
+                "sources": ["gen.py"],
+            },
+        },
+        tb={"sources": ["tb.sv"], "top": "tb"},
+    )
+    Xezim.check_design_supported(design, _settings())
+
+
+def test_a_located_c_source_with_a_wrong_suffix_is_refused_before_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xeda._internal.flows.xezim import _check_foreign_suffix
+
+    (tmp_path / "model.txt").write_text("int one(void) { return 1; }\n")
+    design = Design(
+        name="d",
+        root=tmp_path,
+        rtl={"sources": [{"path": "model.txt", "type": "C"}], "top": None},
+    )
+    with pytest.raises(FlowSettingsException, match="only with one of the extensions"):
+        _check_foreign_suffix(design.rtl.sources[0])
+
+
+@pytest.mark.real_tool
+def test_plusargs_reach_the_testbench(tmp_path: Path) -> None:
+    testbench = (
+        "module tb; integer depth;\n"
+        "  initial begin\n"
+        '    if ($value$plusargs("DEPTH=%d", depth)) $display("depth=%0d", depth);\n'
+        '    $display("verbose=%0d", $test$plusargs("VERBOSE"));\n'
+        "    $finish;\n"
+        "  end\n"
+        "endmodule\n"
+    )
+    flow = _simulate(tmp_path, testbench, plusargs=["+DEPTH=7", "+VERBOSE"])
+    assert flow.succeeded
+    text = (flow.run_path / "sim.log").read_text()
+    assert "depth=7" in text and "verbose=1" in text
+
+
+@pytest.mark.real_tool
+def test_a_c_function_is_called_and_the_cache_stays_in_the_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool caches below `XDG_CACHE_HOME` or the home directory, unless the flow sets it."""
+    home = tmp_path / "home"
+    cache_home = tmp_path / "cache_home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    root = tmp_path / "design"
+    root.mkdir()
+    (root / "add.c").write_text("int add_one(int x) { return x + 1; }\n")
+    testbench = (
+        'module tb; import "DPI-C" function int add_one(int x);\n'
+        '  initial begin $display("r=%0d", add_one(41)); $finish; end\n'
+        "endmodule\n"
+    )
+    (root / "tb.sv").write_text(testbench)
+    design = Design(
+        name="d",
+        root=root,
+        rtl={"sources": [], "top": None},
+        tb={"sources": ["tb.sv", "add.c"], "top": "tb"},
+    )
+    flow = _simulate(tmp_path, testbench, design=design)
+    assert flow.succeeded
+    assert "r=42" in (flow.run_path / "sim.log").read_text()
+    assert any((flow.run_path / "xezim_cache").rglob("*.so")) or any(
+        (flow.run_path / "xezim_cache").rglob("*.dylib")
+    )
+    assert not home.exists() and not cache_home.exists()
+
+
+TWO_BLOCKS = (
+    "module sub(input c, output reg q); initial q = 0; always @(posedge c) q <= ~q; endmodule\n"
+    "module tb; reg c = 0; wire q1, q2; sub a(c, q1); sub b(c, q2);\n"
+    "  always #5 c = ~c;\n"
+    "  initial #100 $finish;\n"
+    "endmodule\n"
+)
+
+
+@pytest.mark.real_tool
+def test_fst_scope_limits_the_dump(tmp_path: Path) -> None:
+    flow = _simulate(tmp_path, TWO_BLOCKS, fst=True, fst_scope=["tb.a"])
+    assert flow.succeeded
+    assert "dumping 2 signals" in (flow.run_path / "sim.log").read_text()
+
+
+@pytest.mark.real_tool
+def test_wave_suppress_leaves_a_module_out(tmp_path: Path) -> None:
+    flow = _simulate(tmp_path, TWO_BLOCKS, fst=True, wave_suppress=["sub"])
+    assert flow.succeeded
+    assert "dumping 3 signals" in (flow.run_path / "sim.log").read_text()
+
+
+CHECKPOINTED = (
+    "module tb; reg c = 0; always #5 c = ~c;\n"
+    '  always @(posedge c) $display("tick %0t", $time);\n'
+    "  initial #100 $finish;\n"
+    "endmodule\n"
+)
+
+
+@pytest.mark.real_tool
+def test_a_checkpoint_saves_and_a_second_run_resumes_from_it(tmp_path: Path) -> None:
+    first = _simulate(tmp_path / "first", CHECKPOINTED, save_at="50 ns")
+    assert first.succeeded
+    checkpoint = first.run_path / first.artifacts["checkpoint"]
+    assert checkpoint.is_file()
+    second = _simulate(tmp_path / "second", CHECKPOINTED, restore=checkpoint)
+    assert second.succeeded
+    text = (second.run_path / "sim.log").read_text()
+    assert "[xezim] restored" in text
+    assert "tick 55000" in text and "tick 45000" not in text
+
+
+@pytest.mark.real_tool
+def test_a_save_time_after_the_end_of_the_run_fails(tmp_path: Path) -> None:
+    flow = _simulate(tmp_path, CHECKPOINTED, save_at="500 ns")
+    assert not flow.succeeded
+    assert "saved no checkpoint" in flow.results["error"]["message"]
+
+
+@pytest.mark.real_tool
+def test_a_checkpoint_that_cannot_be_written_fails(tmp_path: Path) -> None:
+    """The testbench saves to a missing directory. xezim reports it and exits with status 0."""
+    testbench = (
+        "module tb; initial begin\n"
+        '  #1 $save("/nonexistent/directory/x.ckpt");\n'
+        "  #1 $finish;\n"
+        "end endmodule\n"
+    )
+    flow = _simulate(tmp_path, testbench)
+    assert not flow.succeeded
+    assert "cannot save" in flow.results["error"]["message"]
+
+
+@pytest.mark.real_tool
+def test_a_fatal_of_the_tool_fails(tmp_path: Path) -> None:
+    testbench = (
+        "module tb; class C; int x; endclass C h;\n"
+        "  initial begin $display(h.x); $finish; end\n"
+        "endmodule\n"
+    )
+    flow = _simulate(tmp_path, testbench)
+    assert not flow.succeeded
+    assert flow.results["sim.ended_by"] == "fatal"
+
+
+@pytest.mark.real_tool
+def test_an_option_that_xezim_does_not_know_fails(tmp_path: Path) -> None:
+    flow = _simulate(tmp_path, "module tb; initial $finish; endmodule\n", xezim_flags=["--bogus"])
+    assert not flow.succeeded
+    assert "'--bogus'" in flow.results["error"]["message"]
+
+
+def _header_design(root: Path, value: int) -> Design:
+    """A design whose C source includes a header from another directory."""
+    (root / "inc").mkdir(parents=True, exist_ok=True)
+    (root / "src").mkdir(exist_ok=True)
+    (root / "tb.sv").write_text(TIMESCALE + HEADER_TESTBENCH)
+    (root / "inc" / "value.h").write_text(f"#define VALUE {value}\n")
+    (root / "src" / "add.c").write_text(
+        '#include "value.h"\nint add_value(int x) { return x + VALUE; }\n'
+    )
+    return Design(
+        name="d",
+        root=root,
+        rtl={"sources": [], "top": None},
+        tb={"sources": ["tb.sv", "src/add.c", "inc/value.h"], "top": "tb"},
+    )
+
+
+HEADER_TESTBENCH = (
+    'module tb; import "DPI-C" function int add_value(int x);\n'
+    '  initial begin $display("r=%0d", add_value(40)); $finish; end\n'
+    "endmodule\n"
+)
+
+
+@pytest.mark.real_tool
+def test_an_edited_c_header_makes_the_run_stale(tmp_path: Path) -> None:
+    """The header lies in another directory than the C source: its directory is an include path."""
+    root = tmp_path / "design"
+    root.mkdir()
+    first = _simulate(tmp_path, HEADER_TESTBENCH, design=_header_design(root, 2))
+    assert first.succeeded
+    assert "r=42" in (first.run_path / "sim.log").read_text()
+    second = _simulate(tmp_path, HEADER_TESTBENCH, design=_header_design(root, 5))
+    assert "r=45" in (second.run_path / "sim.log").read_text()
+
+
+def test_the_directory_of_a_c_header_is_an_include_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_fake_tools(monkeypatch)
+    root = tmp_path / "design"
+    root.mkdir()
+    (root / "tb.sv").write_text("module tb; endmodule\n")
+    design = _header_design(root, 1)
+    flow = DefaultRunner(tmp_path / "runs", display_results=False).run_flow(Xezim, design, {})
+    assert flow is not None and flow.succeeded
+    command = json.loads((flow.run_path / "fake_xezim.invocations").read_text().splitlines()[-1])
+    assert command[command.index("-CFLAGS") + 1] == f"-I{root / 'inc'}"
+    assert str(root / "inc" / "value.h") not in command
+
+
+def _tool(monkeypatch: pytest.MonkeyPatch, version: str, git_line: str) -> XezimTool:
+    """Build the tool, which checks its version, from a `-V` output with this Git line."""
+    output = f"xezim version {version}\n{git_line}\ntag {version}\n"
+    monkeypatch.setattr(XezimTool, "version_output", output)
+    return XezimTool()
+
+
+def test_a_build_of_the_release_tag_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ToolException) as raised:
+        _tool(monkeypatch, "0.11.7", "git 76251c09 (2026-11-21T16:15:20-08:00)")
+    message = str(raised.value)
+    assert "76251c09" in message and "2026-11-21T16:15:20-08:00" in message
+    assert "6b5a603d" in message and "release after 0.11.7" in message
+    assert "$stop" in message
+
+
+@pytest.mark.parametrize(
+    ("version", "git_line"),
+    [
+        ("0.11.7", "git ff1c120a (2026-12-06T23:40:03-08:00)"),
+        ("0.11.7", "git 6b5a603d (2026-12-05T07:12:32+00:00)"),  # the same instant, in UTC
+        ("0.11.8", "git 76251c09 (2026-11-21T16:15:20-08:00)"),
+        ("0.11.8", "git unknown (unknown)"),
+    ],
+)
+def test_a_build_with_the_fix_or_of_a_later_release_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, version: str, git_line: str
+) -> None:
+    _tool(monkeypatch, version, git_line)
+
+
+@pytest.mark.parametrize(
+    "git_line",
+    [
+        "git unknown (unknown)",  # a build without Git, such as one of the tag's source archive
+        "git abc (not a date)",
+        "git abc (2026-12-06T23:40:03)",  # no time zone
+        "",
+    ],
+)
+def test_a_build_of_0_11_7_without_a_readable_date_is_refused(
+    monkeypatch: pytest.MonkeyPatch, git_line: str
+) -> None:
+    """Without a commit date, nothing shows that the build has the `$stop` fix."""
+    with pytest.raises(ToolException) as raised:
+        _tool(monkeypatch, "0.11.7", git_line)
+    assert "6b5a603d" in str(raised.value) and "Git checkout" in str(raised.value)

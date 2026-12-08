@@ -134,7 +134,8 @@ def _fill(model: BaseModel, root: Path, assigned: set[str], flow: str, prefix: s
 def _flow_for(cls: type[Flow], root: Path, run_path: Path, settings: Flow.Settings) -> Flow:
     """Build `cls` in `root` with `settings`; the design holds one source that the flow reads."""
     kind = sorted(member.name for member in cls.reads_sources or []) or ["Verilog"]
-    suffix = {"Bluespec": "bsv"}.get(kind[0], "src")
+    # xezim compiles a C source only by its extension.
+    suffix = {"Bluespec": "bsv", "C": "c"}.get(kind[0], "src")
     (root / f"x.{suffix}").write_text("x\n")
     design = Design(
         name="d",

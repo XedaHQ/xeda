@@ -13,7 +13,8 @@ bsc is pinned twice, in two files, and one release moves both pins:
   `BSC_SHA256` in `.github/workflows/ci.yml` (the Ubuntu 24.04 tarball) and in
   `.github/workflows/openroad.yml` (the Ubuntu 22.04 tarball, for the image of the OpenROAD job);
 * xezim, by its release tag (no `v`; it is built from source): `XEZIM_VERSION` in
-  `.github/workflows/ci.yml`;
+  `.github/workflows/ci.yml`. An optional `XEZIM_REV` there names a commit of main to build instead
+  of the tag. A newer release replaces the version and removes `XEZIM_REV`;
 * the openXC7 toolchain installer, by a commit: `INSTALLER_REV` in
   `.github/workflows/openxc7.yml`;
 * the OpenROAD-flow-scripts (ORFS) Docker image that runs the OpenROAD tests, by its tag
@@ -53,7 +54,7 @@ import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 CI = Path(".github/workflows/ci.yml")
 TOOLS = Path("src/xeda/_internal/data/tools.json")
@@ -281,8 +282,28 @@ def read_xezim(text: str) -> str:
     return _single(text, _XEZIM_VERSION, "XEZIM_VERSION", _XEZIM_EXAMPLE).group("value")
 
 
+_XEZIM_REV = re.compile(
+    rf'^[ \t]+XEZIM_REV:[ \t]*"(?P<value>{COMMIT.pattern})"[ \t\r]*\n?', re.MULTILINE
+)
+_XEZIM_REV_ANY = re.compile(r"^[ \t]+XEZIM_REV:", re.MULTILINE)
+_XEZIM_REV_EXAMPLE = 'XEZIM_REV: "<40 hexadecimal digits, lower case>"'
+
+
+def read_xezim_rev(text: str) -> Optional[str]:
+    """The commit of main that CI builds instead of the release tag, or `None` without one."""
+    if not _XEZIM_REV_ANY.search(text):
+        return None
+    return _single(text, _XEZIM_REV, "XEZIM_REV", _XEZIM_REV_EXAMPLE).group("value")
+
+
 def write_xezim(text: str, version: str) -> str:
-    return _replace(text, _single(text, _XEZIM_VERSION, "XEZIM_VERSION", _XEZIM_EXAMPLE), version)
+    """Pin the release `version`. A release replaces the commit of main, so the line of
+    `XEZIM_REV` goes away. The step still exports the variable, empty, and CI builds the tag."""
+    rev = read_xezim_rev(text)  # also refuses a malformed line
+    text = _replace(text, _single(text, _XEZIM_VERSION, "XEZIM_VERSION", _XEZIM_EXAMPLE), version)
+    if rev is not None:
+        text = _XEZIM_REV.sub("", text)
+    return text
 
 
 _INSTALLER_REV = re.compile(

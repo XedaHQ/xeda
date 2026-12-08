@@ -2988,10 +2988,9 @@ default severity is ``error``, and the choices are ``warning``, ``error``, ``fai
 selected threshold fails the run. ``timeout`` is a number of seconds of wall-clock time. It stops
 and fails each subprocess invocation that contains simulation. An invocation can combine analysis,
 elaboration and simulation. The limit applies to each invocation and not to their total. An unset
-``timeout`` adds no limit. On every simulator except ``xezim``, a Verilog ``$stop`` is an event of the
-rank ``error`` and fails at the default threshold. ``xezim`` reports ``$stop`` as ``$finish``, so
-a ``$stop`` passes there. A testbench that reports a failure must use ``$error`` or ``$fatal``.
-VHDL ``std.env.stop`` is accepted as completion.
+``timeout`` adds no limit. A Verilog ``$stop`` is an event of the
+rank ``error`` and fails at the default threshold. A testbench that reports a failure must use
+``$error`` or ``$fatal``. VHDL ``std.env.stop`` is accepted as completion.
 
 GHDL and nvc keep the actual end time of the simulator. A stop whose observed time differs from the
 requested ``stop_time`` fails, which matters for designs with sparse clock events. Xeda does not
@@ -3251,24 +3250,53 @@ Other points:
 xezim
 -----
 
-``xezim`` compiles and simulates Verilog and SystemVerilog in one process. Upstream ships no
-binaries: build ``xezim`` from source with Cargo and put it on ``PATH``. The flow supports cocotb,
-UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The flow is experimental
-(see :doc:`stability`).
+``xezim`` compiles and simulates Verilog and SystemVerilog in one process. The flow needs
+``xezim`` 0.11.7 built from a Git checkout of main at commit 6b5a603d (2026-12-04) or later, or
+a later release. The 0.11.7 release tag is refused: it reports a ``$stop`` as a ``$finish``. A
+build of 0.11.7 that gives no commit date in ``xezim -V`` is refused too. Upstream ships no
+binaries: build ``xezim`` from source with Cargo and put it on ``PATH``. The flow supports
+cocotb, UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The flow is
+experimental (see :doc:`stability`).
 
 * A run passes on the end line that ``xezim`` writes in this run, and on its diagnostics. The
   line comes after all output of the design, so output of the design cannot stand in for it.
   ``** Fatal`` and ``UVM_FATAL`` end the run with ``sim.ended_by`` ``fatal``. ``** Error``,
-  ``UVM_ERROR``, ``[xezim][error]`` and a ``let`` error count as errors. ``** Warning`` and
+  ``UVM_ERROR``, ``[xezim][error]`` and a ``let`` error count as errors. So do the lines
+  ``Error: cannot save`` and ``Error: cannot restart from`` of a checkpoint: they are error events
+  that fail the run at the default ``fail_severity`` (``error``), and ``fail_severity`` applies to
+  them. ``[xezim][fatal]`` is a fatal event like ``** Fatal``. ``** Warning`` and
   ``UVM_WARNING`` count as warnings, and so do ``[xezim][warning]`` and ``[WARN]`` during the
   simulation, except the warning that the default phase timeout of UVM prints on every UVM run.
   So a failed assertion, an ``illegal_bins`` hit, a timing violation and a failed UVM test fail at
-  the default ``fail_severity``, although ``xezim`` exits with status 0 for all of them. A line
+  the default ``fail_severity``, although ``xezim`` exits with status 0 for these. A line
   that a testbench prints in one of these forms counts too. A plain ``Error:`` line does not.
-* ``xezim`` reports a Verilog ``$stop`` as ``$finish``. A ``$stop`` passes on this flow, unlike on
-  the other simulators. A testbench that reports a failure must use ``$error`` or ``$fatal``, or
+* A Verilog ``$stop`` fails the run, as on the other simulators. ``xezim`` ends it with its own
+  closing line and exit status 1, and the error message says that the testbench called ``$stop``.
+  A testbench ends a run with ``$finish``, and reports a failure with ``$error`` or ``$fatal``, or
   a UVM error or fatal report.
-* A run that a signal stops fails, although ``xezim`` exits with status 0.
+* ``xezim`` ignores an option that it does not know and prints ``Warning: unknown flag``. Xeda
+  rejects an otherwise passing run for that line, whatever ``fail_severity`` is and also with
+  cocotb. Fix ``xezim_flags``. A failed ``--restore`` makes ``xezim`` exit with status 1.
+* A run that a signal stops fails: ``xezim`` exits with status 130 (SIGINT) or 143 (SIGTERM).
+* ``plusargs`` are the ``+NAME`` and ``+NAME=VALUE`` arguments that ``$test$plusargs`` and
+  ``$value$plusargs`` read. Xeda puts them after the sources. ``random_seed`` sets ``+seed``.
+* A C or C++ design source (extensions ``.c``, ``.C``, ``.cc``, ``.cpp``, ``.cxx`` and ``.c++``)
+  goes to ``xezim`` on its command line, which compiles it for DPI. Planning refuses another
+  extension for a source of type ``C`` or ``Cpp``. A generated source has no file name at
+  planning, so Xeda checks its extension after the generator runs, and the run fails there. ``-CFLAGS`` and ``-LDFLAGS`` in
+  ``xezim_flags`` add compiler and linker arguments. ``xezim`` caches the build, and Xeda sets
+  ``XEZIM_CACHE_DIR`` so that the cache lies in the run directory (``xezim_cache``) and nothing
+  is written below the home directory of the user.
+* ``fst_scope`` limits the FST dump to the signals below the given hierarchical names (it needs
+  ``fst``). ``wave_suppress`` leaves signals out of the VCD and FST dumps: a bare name is a
+  module definition, and a dotted name is a hierarchical path (it needs ``fst`` or ``vcd``).
+* ``save_at`` saves a checkpoint at the end of the last time slot at or before that time, and the
+  run goes on. The file is ``checkpoint.ckpt`` in the run directory, and the artifact
+  ``checkpoint`` names it. A run that ends before it saves fails. ``restore`` starts a run from a
+  checkpoint file, which must lie outside the run directory of the flow: Xeda empties and rewrites
+  that directory, so copy the checkpoint next to the design first. A checkpoint is valid only for
+  the same design and the same ``xezim`` build.
+  A change of the file makes the run stale.
 * ``stop_time`` must be a positive whole number of nanoseconds. Planning refuses any other value.
   Without ``stop_time``, the flow lifts the default limit of 100 ms of simulated time, and a run
   ends at the finish of the testbench.
@@ -3286,7 +3314,8 @@ UVM, SDF annotation, code coverage and the ``vcd`` and ``fst`` waveforms. The fl
   ``coverage.statement``, ``coverage.branch`` and ``coverage.toggle``. Each one is a ratio from 0
   to 1. The artifact ``coverage`` holds the details.
 * ``xezim_flags`` passes other options. A flow-owned option there is refused at planning, and the
-  message names the setting to use.
+  message names the setting to use. ``-xezim_env`` is refused too: the ``XEZIM_*`` variables that
+  it sets are not part of the identity of a run.
 
 Writing a new flow
 ==================

@@ -30556,6 +30556,9 @@
         }
       },
       "artifacts": {
+        "checkpoint": {
+          "when": "when the setting `save_at` is set"
+        },
         "coverage": {
           "when": "when the setting `code_coverage` is set"
         },
@@ -30825,6 +30828,17 @@
           "type": "string",
           "unit": null
         },
+        "fst_scope": {
+          "default": [],
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array[string]",
+          "unit": null
+        },
         "inherit_env": {
           "default": true,
           "schema": {
@@ -30906,6 +30920,17 @@
           "type": "integer",
           "unit": null
         },
+        "plusargs": {
+          "default": [],
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array[string]",
+          "unit": null
+        },
         "random_seed": {
           "default": 1,
           "schema": {
@@ -30923,6 +30948,39 @@
           },
           "type": "string | integer",
           "unit": null
+        },
+        "restore": {
+          "default": null,
+          "schema": {
+            "anyOf": [
+              {
+                "format": "path",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "string",
+          "unit": null
+        },
+        "save_at": {
+          "default": null,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string",
+                "x-xeda-quantity": "time",
+                "x-xeda-unit": "ns"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "time",
+          "unit": "ns"
         },
         "sdf_file": {
           "default": null,
@@ -31031,6 +31089,17 @@
             "type": "string"
           },
           "type": "string",
+          "unit": null
+        },
+        "wave_suppress": {
+          "default": [],
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array[string]",
           "unit": null
         },
         "x_warn": {
