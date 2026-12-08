@@ -332,12 +332,15 @@ def _validate_one_design(
             positions_cache[resolved] = yaml_key_positions(resolved)
         return positions_cache[resolved]
 
+    from .types import UNSET
+
     try:
         if design_file is not None and project is None:
             base = Design.load(design_file, target=target)
         else:
             assert project is not None and design_name is not None
-            base = project.design(design_name, target=target)
+            chosen_target: Any = UNSET if target is None else target
+            base = project.design(design_name, target=chosen_target)
     except (DesignError, ProjectError) as exc:
         diags.extend(
             _error_to_diagnostics(
@@ -391,9 +394,12 @@ def _validate_one_design(
                         if field_prefix
                         else f"targets.{tname}.flows"
                     )
+                    target_only_flows = {
+                        k: v for k, v in tdesign.flows.items() if k not in base.flows
+                    }
                     diags.extend(
                         _unknown_flow_diagnostics(
-                            dict(tdesign.flows),
+                            target_only_flows,
                             file_path=source_file,
                             cwd=cwd,
                             positions=positions,

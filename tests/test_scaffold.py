@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from click.testing import CliRunner
 from xeda import Design, Project
 from xeda._internal.cli import cli
 from xeda._internal.scaffold import LANG_CHOICES, plan_scaffold
+
+pytestmark = pytest.mark.python_compat
 
 
 @pytest.mark.parametrize("lang", LANG_CHOICES)
@@ -158,13 +161,31 @@ def test_unknown_board_and_platform_and_tb_combo(tmp_path: Path) -> None:
     assert res_tb.exit_code == 2
     assert "--tb bsc" in res_tb.output
 
+    res_bsv_cocotb = runner.invoke(
+        cli, ["new", str(tmp_path / "d"), "--lang", "bsv", "--tb", "cocotb"]
+    )
+    assert res_bsv_cocotb.exit_code == 2
+    assert "--tb cocotb" in res_bsv_cocotb.output
 
-def test_plan_scaffold_sanitizes_name(tmp_path: Path) -> None:
+    res_bsv_clk = runner.invoke(
+        cli, ["new", str(tmp_path / "e"), "--lang", "bh", "--clock", "myclk:10ns"]
+    )
+    assert res_bsv_clk.exit_code == 2
+    assert "Custom clock port" in res_bsv_clk.output
+
+
+def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> None:
     plan = plan_scaffold(tmp_path / "123-weird name!", lang="bsv")
     assert plan.name.startswith("design_")
+    assert "-" not in plan.name
     assert plan.tb == "bsc"
 
+    asic = plan_scaffold(tmp_path / "my-asic", lang="sv", tb="none", platform="nangate45")
+    assert asic.name == "my_asic"
+    assert any("xeda run yosys " in cmd for cmd in asic.next_commands)
 
+
+@pytest.mark.real_tool
 @pytest.mark.parametrize(
     ("lang", "tool"),
     [
@@ -177,6 +198,8 @@ def test_plan_scaffold_sanitizes_name(tmp_path: Path) -> None:
 )
 def test_scaffolded_designs_pass_real_lint(tmp_path: Path, lang: str, tool: str) -> None:
     if shutil.which(tool) is None:
+        if os.environ.get("XEDA_TESTS_REQUIRE_TOOLS"):
+            pytest.fail(f"{tool} is required by XEDA_TESTS_REQUIRE_TOOLS but not found on PATH")
         pytest.skip(f"{tool} not installed")
     runner = CliRunner()
     target = tmp_path / f"lint_{lang}"

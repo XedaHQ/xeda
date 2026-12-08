@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..utils import replacing_file
 from .model import ImportCandidate, ImportReport
+
+_YAML_SPECIAL_RE = re.compile(
+    r"^(?:true|false|null|~|[-+]?(?:0|[1-9][0-9]*)|0o[0-7]+|0x[0-9a-fA-F]+|"
+    r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|nan))$",
+    re.IGNORECASE,
+)
 
 
 def _yaml_scalar(val: Any) -> str:
@@ -16,7 +24,12 @@ def _yaml_scalar(val: Any) -> str:
     if isinstance(val, (int, float)):
         return str(val)
     s = str(val)
-    if not s or any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n")):
+    if (
+        not s
+        or s != s.strip()
+        or _YAML_SPECIAL_RE.match(s)
+        or any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n", "\t"))
+    ):
         escaped = s.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return s
@@ -201,18 +214,22 @@ def emit_import(
             "Pass --force to overwrite."
         )
 
-    written: list[Path] = []
-    for rel, content in sorted(files.items()):
-        dest = report.root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
-        written.append(dest)
-
-    registered_path: Path | None = None
+    reg: Path | None = None
     if register_in is not None and not report.project_mode and report.candidates:
         reg = register_in.resolve()
         if not reg.is_file():
             raise FileNotFoundError(f"Project file {reg} does not exist.")
+
+    written: list[Path] = []
+    for rel, content in sorted(files.items()):
+        dest = report.root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with replacing_file(dest, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        written.append(dest)
+
+    registered_path: Path | None = None
+    if reg is not None:
         existing_text = reg.read_text(encoding="utf-8")
         additions: list[str] = []
         for cand in report.candidates:
@@ -224,8 +241,20 @@ def emit_import(
             if rel_to_proj not in existing_text:
                 additions.append(entry)
         if additions:
-            sep = "" if existing_text.endswith("\n") else "\n"
-            reg.write_text(existing_text + sep + "\n".join(additions) + "\n", encoding="utf-8")
+            # Handle flow-empty `designs: []` cleanly by replacing it with a block sequence.
+            if re.search(r"^designs:\s*\[\s*\]\s*$", existing_text, re.MULTILINE):
+                updated = re.sub(
+                    r"^designs:\s*\[\s*\]\s*$",
+                    "designs:\n" + "\n".join(additions),
+                    existing_text,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+            else:
+                sep = "" if existing_text.endswith("\n") else "\n"
+                updated = existing_text + sep + "\n".join(additions) + "\n"
+            with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
+                fh.write(updated)
         registered_path = reg
 
     # Validate generated files using Xeda's own loaders.

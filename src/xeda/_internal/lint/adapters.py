@@ -566,9 +566,31 @@ def _lint_bsc(
         path_map: dict[str, Path] = {}
         listed_stems: set[str] = set()
         for src in sources:
+            if src.file is None:
+                return LintResult(
+                    design_name=design.name,
+                    target=design.target,
+                    tool="bsc",
+                    outcome="skipped",
+                    diagnostics=(),
+                    elapsed_s=time.perf_counter() - t0,
+                    error="Design has unlocated generated sources; run the generator flow first.",
+                )
             real = src.file.resolve()
             link = stage_src / real.name
-            if not link.exists():
+            if link.exists():
+                existing = path_map.get(f"bsc_sources/{real.name}")
+                if existing is not None and existing != real:
+                    return LintResult(
+                        design_name=design.name,
+                        target=design.target,
+                        tool="bsc",
+                        outcome="failed",
+                        diagnostics=(),
+                        elapsed_s=time.perf_counter() - t0,
+                        error=f"Duplicate Bluespec source filename {real.name!r}: {existing} and {real}",
+                    )
+            else:
                 os.symlink(real, link)
             path_map[f"bsc_sources/{real.name}"] = real
             if src.type is SourceType.Bluespec:
@@ -647,32 +669,45 @@ def _lint_bsc(
         cmd += _bsc_macro_flags(macros, cpp=cpp_enabled)
         for extra in bsc_cfg.get("extra_flags") or []:
             cmd.append(str(extra))
-        if top_mod:
-            cmd += ["-g", top_mod]
-        top_src = compile_sources[-1]
-        cmd.append(f"bsc_sources/{top_src.file.name}")
 
         run_env = {**env, "BSC_OPTIONS": ""}
-        proc = subprocess.run(
-            cmd,
-            cwd=str(tmp_path),
-            env=run_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
-        diags, unparsed = parse_bsc_diagnostics(
-            proc.stdout, base_dir=tmp_path, cwd=cwd, path_map=path_map
-        )
+        all_diags: list[Diagnostic] = []
+        all_unparsed: list[str] = []
+        returncode = 0
+        for idx, src in enumerate(compile_sources):
+            is_last = idx == len(compile_sources) - 1
+            step_cmd = list(cmd)
+            if is_last and top_mod:
+                step_cmd += ["-g", top_mod]
+            step_cmd.append(f"bsc_sources/{src.file.name}")
+            proc = subprocess.run(
+                step_cmd,
+                cwd=str(tmp_path),
+                env=run_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            step_diags, step_unparsed = parse_bsc_diagnostics(
+                proc.stdout, base_dir=tmp_path, cwd=cwd, path_map=path_map
+            )
+            all_diags.extend(step_diags)
+            if step_unparsed:
+                all_unparsed.append(step_unparsed)
+            if proc.returncode != 0:
+                returncode = proc.returncode
+                break
+        diags = all_diags
+        unparsed = "\n".join(all_unparsed)
 
     elapsed = time.perf_counter() - t0
-    has_err = proc.returncode != 0 or any(d.severity == "error" for d in diags)
+    has_err = returncode != 0 or any(d.severity == "error" for d in diags)
     has_warn = any(d.severity == "warning" for d in diags)
     outcome: LintOutcome = "failed" if (has_err or (werror and has_warn)) else "passed"
     err_msg = (
-        f"bsc exited with status {proc.returncode}"
-        if proc.returncode != 0 and not any(d.severity == "error" for d in diags)
+        f"bsc exited with status {returncode}"
+        if returncode != 0 and not any(d.severity == "error" for d in diags)
         else None
     )
     return LintResult(
@@ -692,7 +727,12 @@ def _sv_sources(design: Design, *, include_tb: bool) -> list[Path]:
 
     sv_types = {SourceType.Verilog, SourceType.SystemVerilog}
     parts = (design.rtl, design.tb) if include_tb else (design.rtl,)
-    return [src.file.resolve() for part in parts for src in part.sources if src.type in sv_types]
+    return [
+        src.file.resolve()
+        for part in parts
+        for src in part.sources
+        if src.file is not None and src.type in sv_types
+    ]
 
 
 def _sv_include_dirs(
@@ -706,7 +746,7 @@ def _sv_include_dirs(
     parts = (design.rtl, design.tb) if include_tb else (design.rtl,)
     for part in parts:
         for src in part.sources:
-            if src.type in hdr_types:
+            if src.file is not None and src.type in hdr_types:
                 parent = src.file.resolve().parent
                 if parent not in seen:
                     seen.add(parent)
@@ -895,7 +935,10 @@ def _vhdl_sources(design: Design, *, include_tb: bool) -> list[Path]:
 
     parts = (design.rtl, design.tb) if include_tb else (design.rtl,)
     return [
-        src.file.resolve() for part in parts for src in part.sources if src.type is SourceType.Vhdl
+        src.file.resolve()
+        for part in parts
+        for src in part.sources
+        if src.file is not None and src.type is SourceType.Vhdl
     ]
 
 

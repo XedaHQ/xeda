@@ -29,8 +29,8 @@ _HDL_SUFFIXES = frozenset({".sv", ".v", ".vhd", ".vhdl", ".bsv", ".bs"})
 
 
 def _sanitize_name(raw: str) -> str:
-    """Convert a directory or project name into a valid Xeda design name."""
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", raw.strip()).strip("_-")
+    """Convert a directory or project name into a valid Xeda design name and HDL identifier."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw.strip()).strip("_")
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"design_{cleaned}" if cleaned else "design"
     return cleaned.lower()
@@ -396,6 +396,16 @@ def plan_scaffold(
 
     if lang in ("bsv", "bh") and tb_kind == "hdl":
         tb_kind = "bsc"
+    if lang in ("bsv", "bh") and tb_kind == "cocotb":
+        raise click.ClickException(
+            "`--tb cocotb` is not supported for Bluespec starter templates (`bsv`/`bh`); "
+            "use `--tb bsc` or `--tb none`."
+        )
+    if lang in ("bsv", "bh") and clk_port != "CLK":
+        raise click.ClickException(
+            f"Custom clock port {clk_port!r} is not supported for Bluespec starter templates "
+            "(`bsc` generates `CLK`); use `--clock CLK:<period_or_freq>`."
+        )
     if lang not in ("bsv", "bh") and tb_kind == "bsc":
         raise click.ClickException("`--tb bsc` is only valid with `--lang bsv` or `--lang bh`.")
 
@@ -522,6 +532,7 @@ def plan_scaffold(
 
     files[".gitignore"] = "xeda_run/\nxedaproject.local.yaml\n"
 
+    synth_flow = "yosys" if (platform and not board) else "yosys_fpga"
     next_cmds: tuple[str, ...]
     if project:
         next_cmds = (
@@ -531,7 +542,7 @@ def plan_scaffold(
             (
                 f"xeda run {sim_flow} --design-name {design_name}"
                 if tb_sources
-                else f"xeda run yosys_fpga --design-name {design_name}"
+                else f"xeda run {synth_flow} --design-name {design_name}"
             ),
         )
     else:
@@ -541,7 +552,7 @@ def plan_scaffold(
             (
                 f"xeda run {sim_flow} {design_yaml_rel}"
                 if tb_sources
-                else f"xeda run yosys_fpga {design_yaml_rel}"
+                else f"xeda run {synth_flow} {design_yaml_rel}"
             ),
         )
 
@@ -565,12 +576,15 @@ def write_scaffold(plan: ScaffoldPlan, *, force: bool = False) -> list[Path]:
         raise FileExistsError(
             f"Refusing to overwrite existing file(s): {joined}. Pass --force to overwrite."
         )
+    from .utils import replacing_file
+
     written: list[Path] = []
     plan.root.mkdir(parents=True, exist_ok=True)
     for rel, content in sorted(plan.files.items()):
         dest = plan.root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
+        with replacing_file(dest, "w", encoding="utf-8") as fh:
+            fh.write(content)
         written.append(dest)
     return written
 

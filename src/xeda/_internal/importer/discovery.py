@@ -106,17 +106,16 @@ def _discover_design_dirs(
         if depth > 4:
             return
         sub_dirs = sorted(d for d in cur.iterdir() if d.is_dir() and not _should_skip_dir(d.name))
-        # If `cur` (below root) has its own Makefile or is a leaf with HDL files, treat as a unit.
+        # If `cur` has its own Makefile or `src/`/`rtl/`/`tb/` HDL layout, treat it as a design
+        # unit (including `root` itself when a single-design repo is imported with `--project`).
+        has_make = _find_makefile(cur) is not None
+        direct_hdl = any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in cur.iterdir())
+        src_hdl = any(
+            (cur / sub).is_dir()
+            and any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in (cur / sub).iterdir())
+            for sub in ("src", "rtl", "tb")
+        )
         if cur != root:
-            has_make = _find_makefile(cur) is not None
-            direct_hdl = any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in cur.iterdir())
-            src_hdl = any(
-                (cur / sub).is_dir()
-                and any(
-                    f.is_file() and f.suffix.lower() in _HDL_EXTS for f in (cur / sub).iterdir()
-                )
-                for sub in ("src", "rtl", "tb")
-            )
             if has_make or src_hdl:
                 candidates.append(cur)
                 return
@@ -130,6 +129,12 @@ def _discover_design_dirs(
                         )
                     )
                     return
+                candidates.append(cur)
+                return
+        elif has_make or src_hdl:
+            # Root has its own design layout; only descend if child subdirs have their own Makefiles.
+            child_projects = [d for d in sub_dirs if _find_makefile(d) is not None]
+            if not child_projects:
                 candidates.append(cur)
                 return
         for d in sub_dirs:
@@ -180,14 +185,32 @@ def _analyze_single_dir(
         if probe_make:
             probed = probe_makefile(makefile, targets=make_targets)
             warnings.extend(probed.warnings)
-            if probed.variables.get("TOPFILE") and not make_info.bsc_top_file:
-                make_info.bsc_top_file = probed.variables["TOPFILE"]
-            if probed.variables.get("TOPMODULE") and not make_info.bsc_top_module:
-                make_info.bsc_top_module = probed.variables["TOPMODULE"]
-            if probed.variables.get("BSC_PATH"):
-                for entry in probed.variables["BSC_PATH"].split(":"):
+            pvars = probed.variables
+            if pvars.get("TOPFILE") and not make_info.bsc_top_file:
+                make_info.bsc_top_file = pvars["TOPFILE"]
+            if pvars.get("TOPMODULE") and not make_info.bsc_top_module:
+                make_info.bsc_top_module = pvars["TOPMODULE"]
+            if pvars.get("BSC_PATH"):
+                for entry in pvars["BSC_PATH"].split(":"):
                     if entry and entry not in make_info.bsc_search_paths:
                         make_info.bsc_search_paths.append(entry)
+            for src_key in ("VERILOG_SOURCES", "VHDL_SOURCES"):
+                if pvars.get(src_key):
+                    for tok in pvars[src_key].split():
+                        if tok and tok not in make_info.hdl_sources:
+                            make_info.hdl_sources.append(tok)
+            if pvars.get("MODULE") and not make_info.cocotb_module:
+                make_info.cocotb_module = pvars["MODULE"]
+            if pvars.get("TOPLEVEL") and not make_info.cocotb_toplevel:
+                make_info.cocotb_toplevel = pvars["TOPLEVEL"]
+            # Drop static `make_var` unresolved entries that probing resolved to a concrete value.
+            resolved_names = {k for k, v in pvars.items() if v.strip()}
+            if resolved_names:
+                make_info.unresolved = [
+                    u
+                    for u in make_info.unresolved
+                    if not (u.kind == "make_var" and u.name in resolved_names)
+                ]
 
     filelist = _merge_filelists(filelists, design_dir)
     if not hdl and not (filelist and filelist.files) and not (make_info and make_info.hdl_sources):
@@ -208,6 +231,7 @@ def _analyze_single_dir(
             design_name=name,
             design_file=design_file,
             local_files=bs_files,
+            extra_rtl_files=sv_files,
             make_info=make_info,
         )
     elif vhdl_files and not sv_files:

@@ -142,13 +142,11 @@ def add_lint_command(
                         code="project_file_not_found",
                     )
                 project = Project.load(project_path)
+                chosen_target: Any = UNSET if target is None else target
                 if all_designs:
                     for name in project.designs:
-                        designs.append(
-                            project.design(name, target=target if target is not None else None)
-                        )
+                        designs.append(project.design(name, target=chosen_target))
                 else:
-                    chosen_target: Any = UNSET if target is None else target
                     designs.append(
                         project.design(design_name if design_name else UNSET, target=chosen_target)
                     )
@@ -162,11 +160,22 @@ def add_lint_command(
         local = None
         xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
         user_cfg = xdg / "xeda" / "config.yaml"
-        proj_cfg = project.path.with_name("xedaproject.local.yaml") if project is not None else None
+        proj_cfg = (
+            project.path.with_name(f"{project.path.stem}.local.yaml")
+            if project is not None
+            else None
+        )
         if user_cfg.is_file() or (proj_cfg is not None and proj_cfg.is_file()):
             from ..local_settings import local_settings
 
-            local = local_settings(project)
+            try:
+                local = local_settings(project)
+            except ProjectError as exc:
+                if json_flag:
+                    emit_structured(failure_document(exc.code, str(exc)), "json")
+                else:
+                    click.echo(f"Error: {exc}", err=True)
+                sys.exit(2)
         results: list[LintResult] = [
             lint_design(
                 d,

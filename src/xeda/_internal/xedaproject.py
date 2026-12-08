@@ -123,6 +123,8 @@ def find_parent_project_for_design(
         current = start_dir.resolve()
     except OSError:
         return None
+    if (current / ".git").exists():
+        return None
     for parent in current.parents:
         found = [parent / name for name in PROJECT_FILE_NAMES if (parent / name).is_file()]
         if len(found) == 1:

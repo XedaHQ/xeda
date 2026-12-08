@@ -113,6 +113,7 @@ def test_parse_verilator_slang_ghdl_nvc_diagnostics(tmp_path: Path) -> None:
     assert len(n_diags) == 1 and n_diags[0].path == "rtl/adder.vhdl" and n_diags[0].line == 15
 
 
+@pytest.mark.real_tool
 def test_lint_cli_real_sv_and_bsc(monkeypatch: pytest.MonkeyPatch) -> None:
     runner = CliRunner()
     if shutil.which("slang"):

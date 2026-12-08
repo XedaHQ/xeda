@@ -108,12 +108,19 @@ def parse_filelist(
                 for item in tok[len("+define+") :].split("+"):
                     if not item:
                         continue
-                    if "=" in item:
-                        k, v = item.split("=", 1)
+                    expanded, bad = _expand_vars(
+                        item, source=resolved, line_no=line_no, unresolved=info.unresolved
+                    )
+                    if bad:
+                        continue
+                    if "=" in expanded:
+                        k, v = expanded.split("=", 1)
                         info.defines[k] = v
                     else:
-                        info.defines[item] = True
-                    info.provenance.append(Provenance("rtl.defines", item, str(resolved), line_no))
+                        info.defines[expanded] = True
+                    info.provenance.append(
+                        Provenance("rtl.defines", expanded, str(resolved), line_no)
+                    )
                 continue
 
             if tok in ("-I", "+incdir") and idx < len(tokens):
@@ -138,22 +145,28 @@ def parse_filelist(
                 continue
 
             if tok == "-D" and idx < len(tokens):
-                item = tokens[idx]
+                item, bad = _expand_vars(
+                    tokens[idx], source=resolved, line_no=line_no, unresolved=info.unresolved
+                )
                 idx += 1
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    info.defines[k] = v
-                else:
-                    info.defines[item] = True
+                if not bad:
+                    if "=" in item:
+                        k, v = item.split("=", 1)
+                        info.defines[k] = v
+                    else:
+                        info.defines[item] = True
                 continue
 
             if tok.startswith("-D") and len(tok) > 2:
-                item = tok[2:]
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    info.defines[k] = v
-                else:
-                    info.defines[item] = True
+                item, bad = _expand_vars(
+                    tok[2:], source=resolved, line_no=line_no, unresolved=info.unresolved
+                )
+                if not bad:
+                    if "=" in item:
+                        k, v = item.split("=", 1)
+                        info.defines[k] = v
+                    else:
+                        info.defines[item] = True
                 continue
 
             if tok in ("-f", "-F") and idx < len(tokens):
@@ -163,7 +176,19 @@ def parse_filelist(
                     nested_raw, source=resolved, line_no=line_no, unresolved=info.unresolved
                 )
                 if not bad:
-                    nested_path = (resolved.parent / expanded).resolve()
+                    nested_base = resolved.parent if tok == "-F" else root
+                    nested_path = (nested_base / expanded).resolve()
+                    if not nested_path.is_file():
+                        info.unresolved.append(
+                            UnresolvedItem(
+                                kind="filelist",
+                                name=expanded,
+                                reason=f"Included filelist `{expanded}` not found.",
+                                source=str(resolved),
+                                line=line_no,
+                            )
+                        )
+                        continue
                     sub = parse_filelist(
                         nested_path,
                         base_dir=nested_path.parent if tok == "-F" else root,
@@ -204,7 +229,17 @@ def parse_filelist(
             )
             if not bad:
                 f = (root / expanded).resolve()
-                if f not in info.files:
+                if not f.is_file():
+                    info.unresolved.append(
+                        UnresolvedItem(
+                            kind="source",
+                            name=expanded,
+                            reason=f"Source file `{expanded}` listed in {resolved.name} does not exist.",
+                            source=str(resolved),
+                            line=line_no,
+                        )
+                    )
+                elif f not in info.files:
                     info.files.append(f)
                     info.provenance.append(
                         Provenance("rtl.sources", str(f), str(resolved), line_no)

@@ -77,6 +77,7 @@ class MakeVar:
     line: int
     known: bool = True
     unresolved_refs: tuple[str, ...] = ()
+    immediate: bool = False
 
 
 @dataclass
@@ -235,10 +236,10 @@ def _parse_makefile_file(
         if m_ifdef:
             is_else = line_text.startswith("else")
             kw, var_name = m_ifdef.group(1), m_ifdef.group(2)
-            defined = bool(
-                (var_name in variables and variables[var_name].expanded.strip())
-                or env.get(var_name)
-            )
+            if var_name in variables:
+                defined = bool(variables[var_name].expanded.strip())
+            else:
+                defined = bool(env.get(var_name))
             return is_else, (defined if kw == "ifdef" else not defined)
         m_ifeq = _COND_IFEQ_RE.match(line_text)
         if m_ifeq:
@@ -332,9 +333,9 @@ def _parse_makefile_file(
         if m_assign:
             name, op, rhs = m_assign.group(1), m_assign.group(2), m_assign.group(3).strip()
             if op == "?=":
-                if name in variables and variables[name].expanded.strip():
+                if name in variables:
                     continue
-                if name in env and env[name].strip():
+                if name in env:
                     variables[name] = MakeVar(
                         name=name,
                         raw=env[name],
@@ -342,6 +343,7 @@ def _parse_makefile_file(
                         source=resolved,
                         line=line_no,
                         known=True,
+                        immediate=True,
                     )
                     continue
             expanded, unres = _expand_expr(rhs, variables, env, curdir=curdir)
@@ -358,6 +360,7 @@ def _parse_makefile_file(
                     line=line_no,
                     known=not combined_unres,
                     unresolved_refs=combined_unres,
+                    immediate=prev.immediate,
                 )
             else:
                 variables[name] = MakeVar(
@@ -368,6 +371,7 @@ def _parse_makefile_file(
                     line=line_no,
                     known=not unres,
                     unresolved_refs=tuple(dict.fromkeys(unres)),
+                    immediate=op in (":=", "::="),
                 )
 
 
@@ -448,9 +452,11 @@ def parse_makefile_static(
         visited=set(),
     )
 
-    # Re-expand deferred (`=`) variables once all includes have been read.
+    # Re-expand deferred (`=`) variables once all includes have been read (never `:=`/`::=`).
     for _ in range(2):
         for name, mv in list(variables.items()):
+            if mv.immediate:
+                continue
             exp, unres = _expand_expr(mv.raw, variables, env_map, curdir=curdir)
             variables[name] = MakeVar(
                 name=name,
@@ -460,6 +466,7 @@ def parse_makefile_static(
                 line=mv.line,
                 known=not unres,
                 unresolved_refs=tuple(dict.fromkeys(unres)),
+                immediate=False,
             )
     info.variables = variables
 
@@ -520,9 +527,18 @@ def parse_makefile_static(
         if cmd == "bsc":
             _extract_bsc_flags(toks[1:], info, src, line_no)
         elif cmd in ("verilator", "iverilog"):
-            for i, tok in enumerate(toks[1:], start=1):
-                if tok.startswith("-I") and len(tok) > 2:
+            t_idx = 1
+            while t_idx < len(toks):
+                tok = toks[t_idx]
+                t_idx += 1
+                if tok == "-I" and t_idx < len(toks):
+                    info.include_dirs.append(toks[t_idx])
+                    t_idx += 1
+                elif tok.startswith("-I") and len(tok) > 2:
                     info.include_dirs.append(tok[2:])
+                elif tok == "-D" and t_idx < len(toks):
+                    _record_define(info.defines, toks[t_idx], info.provenance, src, line_no)
+                    t_idx += 1
                 elif tok.startswith("-D") and len(tok) > 2:
                     _record_define(info.defines, tok[2:], info.provenance, src, line_no)
                 elif tok.endswith((".sv", ".v")) and tok not in info.hdl_sources:

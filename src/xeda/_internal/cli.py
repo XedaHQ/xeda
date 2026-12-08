@@ -1035,6 +1035,7 @@ def _prompt_removal(question: str) -> bool:
     says yes. The answer is also no when there is no input to read: the input is at its end,
     closed or unreadable."""
     header, *listing, _ = question.splitlines()
+    _bind("escape")
     console.print(f"[red]{escape(header)}[/red]")
     for line in listing:
         _say_scrub(line)

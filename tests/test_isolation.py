@@ -2897,21 +2897,6 @@ REVIEWED_WRITES = [
         "the remote sync: the temporary file that was just created exclusively",
     ),
     (
-        "importer/emit.py",
-        'dest.write_text(content, encoding="utf-8")',
-        "`xeda import`: writes generated Xeda YAML files requested by the caller (checked for collisions)",
-    ),
-    (
-        "importer/emit.py",
-        'reg.write_text(existing_text + sep + "\\n".join(additions) + "\\n", encoding="utf-8")',
-        "`xeda import --register-in`: registers an imported design in the caller-named project file",
-    ),
-    (
-        "importer/makefile_probe.py",
-        'query_mk.write_text("\\n".join(lines) + "\\n", encoding="utf-8")',
-        "`xeda import --probe-make`: writes a temporary query makefile inside `TemporaryDirectory`",
-    ),
-    (
         "lint/adapters.py",
         "os.symlink(item, staged_dir / item.name)",
         "`xeda lint`: stages read-only source symlinks inside a fresh `TemporaryDirectory`",
@@ -2920,11 +2905,6 @@ REVIEWED_WRITES = [
         "lint/adapters.py",
         "os.symlink(real, link)",
         "`xeda lint`: stages read-only source symlinks inside a fresh `TemporaryDirectory`",
-    ),
-    (
-        "scaffold.py",
-        'dest.write_text(content, encoding="utf-8")',
-        "`xeda new` / `xeda init`: writes starter design files requested by the caller",
     ),
 ]
 

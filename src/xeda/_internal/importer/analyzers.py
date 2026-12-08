@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,8 +101,9 @@ _BSV_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTI
 _BH_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b.*\bwhere\b", re.MULTILINE)
 _BSV_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)\s*::", re.MULTILINE)
 _BH_IMPORT_RE = re.compile(r"^\s*import\s+(?:qualified\s+)?([A-Z][A-Za-z0-9_]*)\b", re.MULTILINE)
+# Linear-time regex (avoids nested quantified attribute groups that cause catastrophic backtracking).
 _BSV_SYNTH_MOD_RE = re.compile(
-    r"\(\*\s*synthesize\s*\*\)\s*(?:(?:\(\*.*?\*\)\s*)*)module\s+(?:\[[^\]]*\]\s*)?"
+    r"\(\*\s*synthesize\s*\*\)\s*(?:\(\*[^*]*\*\)\s*)?module\s+(?:\[[^\]]*\]\s*)?"
     r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:#\s*\([^)]*\)\s*)?\(([^)]*)\)",
     re.DOTALL,
 )
@@ -213,6 +215,7 @@ def analyze_bluespec(
     design_name: str,
     design_file: str,
     local_files: Sequence[Path],
+    extra_rtl_files: Sequence[Path] = (),
     make_info: StaticMakeInfo | None = None,
 ) -> ImportCandidate:
     """Analyze a Bluespec (BSV or BH) design directory with package dependency closure."""
@@ -379,6 +382,12 @@ def analyze_bluespec(
     else:
         rtl_sources = [_rel_posix(info.path, root) for info in ordered]
 
+    # Preserve any mixed-language Verilog/SystemVerilog files alongside Bluespec sources.
+    for extra_f in sorted(extra_rtl_files):
+        rel = _rel_posix(extra_f, root)
+        if rel not in rtl_sources and rel not in tb_sources:
+            rtl_sources.append(rel)
+
     # Include any C sources referenced by BDPI / Makefile.
     if make_info:
         for c_src in make_info.bsc_c_sources:
@@ -387,9 +396,14 @@ def analyze_bluespec(
                 if cand.is_file():
                     rtl_sources.append(_rel_posix(cand, root))
 
-    # Enable `cpp: true` only when sources use preprocessor directives or defines are present
-    # (avoiding spurious `-Winvalid-pp-token` warnings on apostrophes in plain BH comments).
-    needs_cpp = bool(any(i.has_cpp for i in ordered) or (make_info and make_info.bsc_defines))
+    # Enable `cpp: true` when sources use preprocessor directives, defines are present, or a
+    # non-BH Makefile explicitly requests `-cpp` (avoiding `-Winvalid-pp-token` on BH comments).
+    all_bh = bool(ordered) and all(i.is_bh for i in ordered)
+    needs_cpp = bool(
+        any(i.has_cpp for i in ordered)
+        or (make_info and make_info.bsc_defines)
+        or (make_info and make_info.bsc_cpp and not all_bh)
+    )
     all_cpp_macros: list[str] = []
     for info in ordered:
         for m in info.cpp_macros:
@@ -531,6 +545,9 @@ def _try_slang_tops(files: Sequence[Path], cwd: Path) -> set[str] | None:
         proc = run_child(
             [slang, "--ast-json", "-", "--quiet", *(str(f) for f in files)],
             cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
             timeout=10.0,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -628,7 +645,11 @@ def analyze_verilog(
         m for m in mod_to_file if (slang_tops and m in slang_tops) or m not in instantiated
     ]
 
-    tb_mods = [m for m in top_candidates if mod_ports_empty.get(m) or mod_has_tb_hints.get(m)]
+    tb_mods = [
+        m
+        for m in top_candidates
+        if mod_has_tb_hints.get(m) or (mod_ports_empty.get(m) and mod_has_delay.get(m))
+    ]
     rtl_mods = [m for m in mod_to_file if m not in tb_mods]
 
     tb_top: str | None = tb_mods[0] if tb_mods else None
@@ -751,7 +772,13 @@ def analyze_vhdl(
                 ent.lower().startswith("tb_")
                 or ent.lower().endswith("_tb")
                 or "tb" in f.stem.lower()
-                or "port" not in clean.lower()
+                or (
+                    "port" not in clean.lower()
+                    and (
+                        "std.env" in clean.lower()
+                        or re.search(r"\bwait\s+for\b|\bassert\b", clean, re.I) is not None
+                    )
+                )
             )
             if is_tb:
                 tb_entities.append(ent)
@@ -783,11 +810,13 @@ def analyze_vhdl(
     for f in files:
         _visit(f)
 
-    tb_set = {entity_to_file[e.lower()] for e in tb_entities if e.lower() in entity_to_file}
-    rtl_files = [f for f in ordered if f not in tb_set]
-    tb_files = [f for f in ordered if f in tb_set]
-
     rtl_entities = [e for e in entity_to_file if e not in {t.lower() for t in tb_entities}]
+    rtl_entity_files = {entity_to_file[e] for e in rtl_entities}
+    tb_set = {entity_to_file[e.lower()] for e in tb_entities if e.lower() in entity_to_file}
+    # Retain files that contain both RTL and TB entities in `rtl_files`.
+    tb_only_set = tb_set - rtl_entity_files
+    rtl_files = [f for f in ordered if f not in tb_only_set]
+    tb_files = [f for f in ordered if f in tb_only_set]
     rtl_tops = [e for e in rtl_entities if e not in instantiated]
     rtl_top = rtl_tops[0] if rtl_tops else (rtl_entities[0] if rtl_entities else None)
     tb_top = tb_entities[0] if tb_entities else None

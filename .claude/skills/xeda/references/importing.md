@@ -14,7 +14,7 @@ files, and run fast linting.
 | Import into one inline `xedaproject.yaml` | `xeda import <dir> --project --single-file` |
 | Import one subfolder and register it | `xeda import <subdir> --register-in xedaproject.yaml` |
 | List all designs in a project | `xeda list-designs [--json]` |
-| Validate a design or project (no EDA tool) | `xeda validate [file] [--all-targets] [--json]` |
+| Validate a design or project (no EDA tool) | `xeda validate [design] [--xedaproject FILE] [--all-targets] [--json]` |
 | Fast IDE-friendly HDL lint | `xeda lint [file] [--all-designs] [--tb] [--werror] [--json]` |
 
 ## Three-tier import workflow
@@ -31,8 +31,9 @@ files, and run fast linting.
 ### Tier 2 — Opt-in Makefile probing (`--probe-make`)
 
 When a Makefile computes variables dynamically, pass `--probe-make` (optionally with
-`--make-target <target>`). Xeda runs `make -n` in the Makefile directory and warns that GNU Make can
-still execute `$(shell ...)` expressions during a dry run.
+`--make-target <target>`). Xeda runs a GNU Make variable query (and `make -n -B` for any
+requested targets) in the Makefile directory and warns that GNU Make can execute `$(shell ...)`
+expressions during both invocations.
 
 ### Tier 3 — Agent-assisted playbook
 
@@ -49,5 +50,6 @@ When `xeda import --dry-run --json` reports `unresolved` items or `incomplete: t
    file, place the full dependency closure in `rtl.sources`, set `rtl.top` to the synthesizable
    wrapper, and set `tb.top` to `mkTop` with empty `tb.sources`.
 5. Run `xeda validate --all-targets --json`, then `xeda lint --all-designs --json`, then a quick
-   simulation (`xeda run bsc_sim`, `xeda run verilator`, or `xeda run ghdl_sim`) to confirm the
+   simulation (for example, `xeda run bsc_sim --design-name <name>`,
+   `xeda run verilator <design.yaml>`, or `xeda run ghdl_sim <design.yaml>`) to confirm the
    imported configuration.

@@ -127,14 +127,18 @@ def _collect_node_positions(
             mark = key_node.start_mark
             pos = (mark.line + 1, mark.column + 1)
             full = f"{prefix}.{key}" if prefix else key
-            positions.setdefault(full, pos)
+            # Real keys take precedence over synthetic parents created by earlier dotted keys.
+            positions[full] = pos
             # Expand dotted keys (`clock.port`) so lookups for parent or leaf paths both hit.
             if "." in key:
                 parts = key.split(".")
                 running = prefix
-                for part in parts:
+                for idx, part in enumerate(parts):
                     running = f"{running}.{part}" if running else part
-                    positions.setdefault(running, pos)
+                    if idx == len(parts) - 1:
+                        positions[running] = pos
+                    else:
+                        positions.setdefault(running, pos)
                 _collect_node_positions(value_node, running, positions)
             else:
                 _collect_node_positions(value_node, full, positions)

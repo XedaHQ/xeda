@@ -118,6 +118,14 @@ def add_import_command(
                 click.echo(f"Error: {msg}", err=True)
             sys.exit(2)
 
+        if register_in is not None and (project or single_file):
+            msg = "`--register-in` cannot be combined with `--project` or `--single-file`."
+            if json_flag:
+                emit_structured(failure_document("invalid_option", msg), "json")
+            else:
+                click.echo(f"Error: {msg}", err=True)
+            sys.exit(2)
+
         target = path if path is not None else Path.cwd()
         report = analyze_path(
             target,
@@ -143,7 +151,7 @@ def add_import_command(
                 force=force,
                 register_in=register_in,
             )
-        except (FileExistsError, FileNotFoundError) as exc:
+        except OSError as exc:
             if json_flag:
                 emit_structured(failure_document("emit_failed", str(exc)), "json")
             else:

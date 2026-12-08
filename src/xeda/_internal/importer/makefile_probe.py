@@ -6,12 +6,14 @@ Never runs by default; callers must pass `--probe-make` explicitly.
 from __future__ import annotations
 
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
 from ..proc_utils import run_child
+from ..utils import replacing_file
 
 _QUERY_VARS = (
     "TOPFILE",
@@ -30,8 +32,8 @@ _QUERY_VARS = (
 )
 
 PROBE_WARNING = (
-    "`--probe-make` invokes `make -n`, which can still execute `$(shell ...)` expressions "
-    "inside the Makefile."
+    "`--probe-make` invokes `make` (variable query and `make -n`), which can execute `$(shell ...)` "
+    "expressions inside the Makefile."
 )
 
 
@@ -63,16 +65,20 @@ def probe_makefile(
         lines = [".PHONY: __xeda_dump_vars__", "__xeda_dump_vars__:"]
         for var in _QUERY_VARS:
             lines.append(f"\t@printf '%s=%s\\n' '{var}' '$({var})'")
-        query_mk.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with replacing_file(query_mk, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
 
         try:
             proc = run_child(
                 [make_bin, "-s", "-f", makefile.name, "-f", str(query_mk), "__xeda_dump_vars__"],
                 cwd=make_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
                 timeout=timeout,
             )
             if proc.returncode == 0:
-                for raw_line in proc.stdout.splitlines():
+                for raw_line in (proc.stdout or "").splitlines():
                     if "=" in raw_line:
                         k, v = raw_line.split("=", 1)
                         if v.strip():
@@ -89,6 +95,9 @@ def probe_makefile(
                 proc2 = run_child(
                     [make_bin, "-n", "-B", "-f", makefile.name, *targets],
                     cwd=make_dir,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
                     timeout=timeout,
                 )
                 if proc2.stdout:
