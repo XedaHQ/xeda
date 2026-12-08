@@ -104,15 +104,29 @@ def _tool_env(local: LocalSettings | None, *, need_tool: str | None = None) -> d
     # Only scan the tool store when private settings pin a suite or the tool is not yet on PATH.
     has_tool_pin = bool(local is not None and local.tools)
     if has_tool_pin or need_tool is None or shutil.which(need_tool, path=env.get("PATH")) is None:
-        try:
-            from ..tool_store import launch_selection
+        from ..tool_store import ToolNotInstalled, launch_selection
 
+        try:
             tools_cfg = local.tools if local is not None else {}
             selected = launch_selection(env, tools_cfg)
             if selected is not None:
                 suite_bin = str(selected.bin)
                 existing = env.get("PATH", "")
-                env["PATH"] = f"{suite_bin}{os.pathsep}{existing}" if existing else suite_bin
+                if extra_dirs:
+                    # Keep private `path:` entries ahead of the installed suite.
+                    base_path = env.get("PATH", "")
+                    prefix = os.pathsep.join(extra_dirs)
+                    rest = (
+                        base_path[len(prefix) :].lstrip(os.pathsep)
+                        if base_path.startswith(prefix)
+                        else base_path
+                    )
+                    env["PATH"] = os.pathsep.join(p for p in (prefix, suite_bin, rest) if p)
+                else:
+                    env["PATH"] = f"{suite_bin}{os.pathsep}{existing}" if existing else suite_bin
+        except ToolNotInstalled:
+            if has_tool_pin:
+                raise
         except Exception:
             pass
     return env
@@ -469,13 +483,25 @@ def parse_nvc_diagnostics(
 # --------------------------------------------------------------------------- Tool runners
 
 
-def _flow_table(design: Design, *names: str) -> dict[str, Any]:
-    """Merge selected flow settings tables from `design.flows` (later names win)."""
+def _flow_table(design: Design, *names: str, local: LocalSettings | None = None) -> dict[str, Any]:
+    """Merge selected flow settings from project layer, `design.flows`, and `local`."""
     merged: dict[str, Any] = {}
-    for name in names:
-        table = design.flows.get(name)
-        if isinstance(table, Mapping):
-            merged.update(table)
+    layers: list[Mapping[str, Any]] = []
+    project_layer = getattr(design, "_project_layer", None)
+    if isinstance(project_layer, Mapping):
+        layers.append(project_layer)
+    if isinstance(design.flows, Mapping):
+        layers.append(design.flows)
+    if local is not None:
+        for attr in ("user", "project"):
+            layer = getattr(local, attr, None)
+            if isinstance(layer, Mapping):
+                layers.append(layer)
+    for layer in layers:
+        for name in names:
+            table = layer.get(name)
+            if isinstance(table, Mapping):
+                merged.update(table)
     return merged
 
 
@@ -502,6 +528,7 @@ def _lint_bsc(
     werror: bool,
     cwd: Path,
     env: dict[str, str],
+    local: LocalSettings | None = None,
 ) -> LintResult:
     from ..design import SourceType
 
@@ -518,10 +545,14 @@ def _lint_bsc(
             error="Executable 'bsc' not found on PATH.",
         )
 
-    bsc_cfg = _flow_table(design, "bsc", "bsc_sim") if include_tb else _flow_table(design, "bsc")
+    bsc_cfg = (
+        _flow_table(design, "bsc", "bsc_sim", local=local)
+        if include_tb
+        else _flow_table(design, "bsc", local=local)
+    )
     if not bsc_cfg and not include_tb:
         # Pick up `cpp` or `search_paths` declared under `bsc_sim` when `bsc` is absent.
-        bsc_cfg = _flow_table(design, "bsc_sim")
+        bsc_cfg = _flow_table(design, "bsc_sim", local=local)
 
     bs_types = {SourceType.Bluespec, SourceType.BluespecHeader}
     cpp_enabled = bool(bsc_cfg.get("cpp", False))
@@ -768,6 +799,7 @@ def _lint_verilator(
     werror: bool,
     cwd: Path,
     env: dict[str, str],
+    local: LocalSettings | None = None,
 ) -> LintResult:
     t0 = time.perf_counter()
     exe = _which("verilator", env)
@@ -792,9 +824,14 @@ def _lint_verilator(
             elapsed_s=time.perf_counter() - t0,
             error="No Verilog/SystemVerilog sources to lint.",
         )
-    cfg = _flow_table(design, "verilator")
+    cfg = _flow_table(design, "verilator", local=local)
     warn_flags = list(cfg.get("warn_flags") or ["-Wall"])
     cmd = [exe, "--lint-only", *warn_flags]
+    timing_cfg = cfg.get("timing")
+    if timing_cfg is True or (timing_cfg is None and include_tb):
+        cmd.append("--timing")
+    elif timing_cfg is False:
+        cmd.append("--no-timing")
     if not (werror or cfg.get("warnings_fatal", False)):
         cmd.append("-Wno-fatal")
     top = design.tb.top[0] if include_tb and design.tb.top else design.rtl.top
@@ -807,24 +844,35 @@ def _lint_verilator(
         defines.update(design.tb.defines)
     for key, val in defines.items():
         cmd.append(f"-D{key}" if val is None else f"-D{key}={val}")
-    params: dict[str, Any] = dict(design.rtl.parameters)
-    if include_tb:
-        params.update(design.tb.parameters)
+    params: dict[str, Any] = (
+        dict(design.tb.parameters) if include_tb else dict(design.rtl.parameters)
+    )
     for key, val in params.items():
         cmd.append(f"-G{key}={val}")
     cmd.extend(str(s) for s in sources)
 
     with tempfile.TemporaryDirectory(prefix="xeda-lint-verilator-") as tmp:
         tmp_path = Path(tmp)
-        proc = subprocess.run(
-            cmd,
-            cwd=str(tmp_path),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp_path),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            return LintResult(
+                design_name=design.name,
+                target=design.target,
+                tool="verilator",
+                outcome="failed",
+                diagnostics=(),
+                elapsed_s=time.perf_counter() - t0,
+                error=f"Failed to start verilator: {exc}",
+            )
         diags, unparsed = parse_verilator_diagnostics(proc.stdout, base_dir=tmp_path, cwd=cwd)
 
     elapsed = time.perf_counter() - t0
@@ -854,6 +902,7 @@ def _lint_slang(
     werror: bool,
     cwd: Path,
     env: dict[str, str],
+    local: LocalSettings | None = None,
 ) -> LintResult:
     t0 = time.perf_counter()
     exe = _which("slang", env)
@@ -878,7 +927,7 @@ def _lint_slang(
             elapsed_s=time.perf_counter() - t0,
             error="No Verilog/SystemVerilog sources to lint.",
         )
-    cfg = _flow_table(design, "verilator")
+    cfg = _flow_table(design, "verilator", local=local)
     cmd = [exe, "--color-diagnostics=false"]
     top = design.tb.top[0] if include_tb and design.tb.top else design.rtl.top
     if top:
@@ -981,6 +1030,10 @@ def _lint_vhdl(
         ghdl_std, nvc_std = "08", "2008"
     elif std in ("93", "1993"):
         ghdl_std, nvc_std = "93", "1993"
+    elif std in ("87", "1987"):
+        ghdl_std, nvc_std = "87", "1993"
+    elif std in ("02", "2002"):
+        ghdl_std, nvc_std = "02", "2002"
     elif std in ("19", "2019"):
         ghdl_std, nvc_std = "19", "2019"
     else:
@@ -1037,7 +1090,18 @@ def lint_design(
 ) -> LintResult:
     """Run fast RTL/HDL lint on `design` and return normalized diagnostics."""
     need = None if tool == "auto" else tool
-    env = _tool_env(local, need_tool=need)
+    try:
+        env = _tool_env(local, need_tool=need)
+    except Exception as exc:
+        return LintResult(
+            design_name=design.name,
+            target=design.target,
+            tool=tool,
+            outcome="failed",
+            diagnostics=(),
+            elapsed_s=0.0,
+            error=str(exc),
+        )
     chosen, reason = select_lint_tool(design, requested=tool, include_tb=include_tb, env=env)
     if chosen is None:
         return LintResult(
@@ -1050,11 +1114,17 @@ def lint_design(
             error=reason,
         )
     if chosen == "bsc":
-        return _lint_bsc(design, include_tb=include_tb, werror=werror, cwd=cwd, env=env)
+        return _lint_bsc(
+            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
+        )
     if chosen == "verilator":
-        return _lint_verilator(design, include_tb=include_tb, werror=werror, cwd=cwd, env=env)
+        return _lint_verilator(
+            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
+        )
     if chosen == "slang":
-        return _lint_slang(design, include_tb=include_tb, werror=werror, cwd=cwd, env=env)
+        return _lint_slang(
+            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
+        )
     if chosen in ("nvc", "ghdl"):
         return _lint_vhdl(
             design, tool=chosen, include_tb=include_tb, werror=werror, cwd=cwd, env=env

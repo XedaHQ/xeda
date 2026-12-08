@@ -132,9 +132,23 @@ def _discover_design_dirs(
                 candidates.append(cur)
                 return
         elif has_make or src_hdl:
-            # Root has its own design layout; only descend if child subdirs have their own Makefiles.
-            child_projects = [d for d in sub_dirs if _find_makefile(d) is not None]
-            if not child_projects:
+            # Only treat `root` as a single design when no child subdirs have their own design
+            # layout (Makefile, `src/`/`rtl/`/`tb/` HDL, or direct HDL files).
+            def _child_has_design(child: Path) -> bool:
+                if _find_makefile(child) is not None:
+                    return True
+                if any(
+                    (child / sub).is_dir()
+                    and any(
+                        f.is_file() and f.suffix.lower() in _HDL_EXTS
+                        for f in (child / sub).iterdir()
+                    )
+                    for sub in ("src", "rtl", "tb")
+                ):
+                    return True
+                return False
+
+            if not any(_child_has_design(d) for d in sub_dirs):
                 candidates.append(cur)
                 return
         for d in sub_dirs:
@@ -146,12 +160,14 @@ def _discover_design_dirs(
     return candidates, skipped
 
 
-def _merge_filelists(paths: Sequence[Path], base_dir: Path) -> FilelistInfo | None:
+def _merge_filelists(
+    paths: Sequence[Path], base_dir: Path, *, env: Mapping[str, str] | None = None
+) -> FilelistInfo | None:
     if not paths:
         return None
     merged = FilelistInfo()
     for p in paths:
-        sub = parse_filelist(p, base_dir=base_dir)
+        sub = parse_filelist(p, base_dir=base_dir, env=env)
         for f in sub.files:
             if f not in merged.files:
                 merged.files.append(f)
@@ -212,18 +228,29 @@ def _analyze_single_dir(
                     if not (u.kind == "make_var" and u.name in resolved_names)
                 ]
 
-    filelist = _merge_filelists(filelists, design_dir)
-    if not hdl and not (filelist and filelist.files) and not (make_info and make_info.hdl_sources):
+    filelist = _merge_filelists(filelists, design_dir, env=env)
+    effective_hdl: list[Path] = list(hdl)
+    if filelist:
+        for f in filelist.files:
+            if f.is_file() and f not in effective_hdl:
+                effective_hdl.append(f)
+    if make_info:
+        for raw_src in make_info.hdl_sources:
+            if "$(" not in raw_src and "${" not in raw_src:
+                p = (design_dir / raw_src).resolve()
+                if p.is_file() and p not in effective_hdl:
+                    effective_hdl.append(p)
+    if not effective_hdl:
         return None, warnings
 
     name = _sanitize_design_name(explicit_name or design_dir.name)
     rel_dir = Path(os.path.relpath(design_dir.resolve(), project_root.resolve())).as_posix()
     design_file = f"{name}.yaml" if rel_dir == "." else f"{rel_dir}/{name}.yaml"
 
-    # Decide primary language.
-    bs_files = [f for f in hdl if f.suffix.lower() in (".bs", ".bsv")]
-    sv_files = [f for f in hdl if f.suffix.lower() in (".sv", ".v")]
-    vhdl_files = [f for f in hdl if f.suffix.lower() in (".vhd", ".vhdl")]
+    # Decide primary language from the effective source list (local + filelists + Makefile).
+    bs_files = [f for f in effective_hdl if f.suffix.lower() in (".bs", ".bsv")]
+    sv_files = [f for f in effective_hdl if f.suffix.lower() in (".sv", ".v")]
+    vhdl_files = [f for f in effective_hdl if f.suffix.lower() in (".vhd", ".vhdl")]
 
     if bs_files:
         cand = analyze_bluespec(
@@ -248,7 +275,7 @@ def _analyze_single_dir(
             design_dir,
             design_name=name,
             design_file=design_file,
-            local_files=sv_files or hdl,
+            local_files=sv_files or effective_hdl,
             filelist=filelist,
             make_info=make_info,
             cocotb_files=cocotb_py,

@@ -195,6 +195,39 @@ def plan_import_files(report: ImportReport) -> dict[str, str]:
     return files
 
 
+def _insert_into_designs_section(existing_text: str, additions: list[str]) -> str:
+    """Insert YAML list items into the `designs:` section without corrupting later keys."""
+    if re.search(r"^designs:\s*\[\s*\]\s*$", existing_text, re.MULTILINE):
+        return re.sub(
+            r"^designs:\s*\[\s*\]\s*$",
+            "designs:\n" + "\n".join(additions),
+            existing_text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    lines = existing_text.splitlines(keepends=True)
+    designs_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^designs\s*:\s*(?:#.*)?$", line):
+            designs_idx = idx
+            break
+    if designs_idx is None:
+        sep = "" if existing_text.endswith("\n") else "\n"
+        return existing_text + sep + "designs:\n" + "\n".join(additions) + "\n"
+    insert_at = designs_idx + 1
+    while insert_at < len(lines):
+        ln = lines[insert_at]
+        # Stop at the next top-level key (non-empty, non-comment, not indented).
+        if ln.strip() and not ln.lstrip().startswith("#") and not ln[0].isspace():
+            break
+        insert_at += 1
+    inserted = [item + "\n" for item in additions]
+    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] += "\n"
+    lines[insert_at:insert_at] = inserted
+    return "".join(lines)
+
+
 def emit_import(
     report: ImportReport,
     *,
@@ -241,30 +274,24 @@ def emit_import(
             if rel_to_proj not in existing_text:
                 additions.append(entry)
         if additions:
-            # Handle flow-empty `designs: []` cleanly by replacing it with a block sequence.
-            if re.search(r"^designs:\s*\[\s*\]\s*$", existing_text, re.MULTILINE):
-                updated = re.sub(
-                    r"^designs:\s*\[\s*\]\s*$",
-                    "designs:\n" + "\n".join(additions),
-                    existing_text,
-                    count=1,
-                    flags=re.MULTILINE,
-                )
-            else:
-                sep = "" if existing_text.endswith("\n") else "\n"
-                updated = existing_text + sep + "\n".join(additions) + "\n"
+            updated = _insert_into_designs_section(existing_text, additions)
             with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
                 fh.write(updated)
         registered_path = reg
 
-    # Validate generated files using Xeda's own loaders.
+    # Validate generated files using Xeda's own loaders, including building every complete design.
     val_errors: list[str] = []
     from ..design import Design
     from ..project import Project
 
     if "xedaproject.yaml" in files:
         try:
-            Project.load(report.root / "xedaproject.yaml")
+            proj = Project.load(report.root / "xedaproject.yaml")
+            for name in proj.designs:
+                try:
+                    proj.design(name)
+                except Exception as exc:
+                    val_errors.append(f"xedaproject.yaml ({name}): {exc}")
         except Exception as exc:
             val_errors.append(f"xedaproject.yaml: {exc}")
     else:
@@ -275,6 +302,14 @@ def emit_import(
                 Design.load(report.root / cand.design_file)
             except Exception as exc:
                 val_errors.append(f"{cand.design_file}: {exc}")
+        if registered_path is not None:
+            try:
+                reg_proj = Project.load(registered_path)
+                for cand in report.candidates:
+                    if not cand.incomplete and cand.name in reg_proj.designs:
+                        reg_proj.design(cand.name)
+            except Exception as exc:
+                val_errors.append(f"{registered_path}: {exc}")
 
     return EmitResult(
         files=files,

@@ -132,6 +132,8 @@ def add_lint_command(
                 project_path = resolve_project_file(xedaproject, cwd)
                 if project_path is None:
                     hint = parent_project_hint(design_file, start_dir=cwd)
+                elif xedaproject is not None:
+                    project = Project.load(project_path)
                 designs.append(Design.load(design_file, target=target))
             else:
                 project_path = resolve_project_file(xedaproject, cwd)
@@ -226,6 +228,9 @@ def add_lint_command(
                     f"{label} ({res.tool}): {res.outcome} - {res.error}",
                     err=res.outcome == "failed",
                 )
+                if res.unparsed_output:
+                    for raw_line in res.unparsed_output.splitlines()[:10]:
+                        click.echo(f"  {raw_line}", err=res.outcome == "failed")
                 continue
             for diag in res.diagnostics:
                 click.echo(

@@ -541,6 +541,12 @@ def _try_slang_tops(files: Sequence[Path], cwd: Path) -> set[str] | None:
     slang = shutil.which("slang")
     if not slang or not files:
         return None
+    import threading
+
+    timed_out = threading.Event()
+    timer = threading.Timer(10.0, timed_out.set)
+    timer.daemon = True
+    timer.start()
     try:
         proc = run_child(
             [slang, "--ast-json", "-", "--quiet", *(str(f) for f in files)],
@@ -548,9 +554,9 @@ def _try_slang_tops(files: Sequence[Path], cwd: Path) -> set[str] | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=10.0,
+            canceled=timed_out.is_set,
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
             return None
         doc = json.loads(proc.stdout)
         tops: set[str] = set()
@@ -560,6 +566,8 @@ def _try_slang_tops(files: Sequence[Path], cwd: Path) -> set[str] | None:
         return tops or None
     except Exception:
         return None
+    finally:
+        timer.cancel()
 
 
 def analyze_verilog(
@@ -640,6 +648,32 @@ def analyze_verilog(
             if callee not in _SV_KEYWORDS:
                 instantiated.add(callee)
 
+    # Resolve any instantiated modules from filelist `-y` library directories; report if unresolved.
+    if filelist and filelist.libdirs:
+        missing_mods = sorted(m for m in instantiated if m not in mod_to_file)
+        for mod_name in missing_mods:
+            resolved_lib: Path | None = None
+            for ldir in filelist.libdirs:
+                for ext in (".sv", ".v"):
+                    cand_lib = (ldir / f"{mod_name}{ext}").resolve()
+                    if cand_lib.is_file():
+                        resolved_lib = cand_lib
+                        break
+                if resolved_lib is not None:
+                    break
+            if resolved_lib is not None:
+                if resolved_lib not in ordered_files:
+                    ordered_files.append(resolved_lib)
+                    mod_to_file[mod_name] = resolved_lib
+            else:
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="libdir",
+                        name=mod_name,
+                        reason=f"Module `{mod_name}` not found in local files or `-y` library directories.",
+                    )
+                )
+
     slang_tops = _try_slang_tops(ordered_files, root)
     top_candidates = [
         m for m in mod_to_file if (slang_tops and m in slang_tops) or m not in instantiated
@@ -660,11 +694,14 @@ def analyze_verilog(
         rtl_tops = [m for m in rtl_mods if m not in instantiated]
         rtl_top = rtl_tops[0] if rtl_tops else (rtl_mods[0] if rtl_mods else None)
 
+    rtl_file_set = {mod_to_file[m] for m in rtl_mods if m in mod_to_file}
     tb_file_set = {mod_to_file[m] for m in tb_mods if m in mod_to_file}
-    rtl_files_ordered = [f for f in pkg_files if f not in tb_file_set] + [
-        f for f in ordered_files if f not in pkg_files and f not in tb_file_set
+    # Keep files that contain both RTL and TB modules in `rtl.sources`.
+    tb_only_files = tb_file_set - rtl_file_set
+    rtl_files_ordered = [f for f in pkg_files if f not in tb_only_files] + [
+        f for f in ordered_files if f not in pkg_files and f not in tb_only_files
     ]
-    tb_files_ordered = [f for f in ordered_files if f in tb_file_set]
+    tb_files_ordered = [f for f in ordered_files if f in tb_only_files]
 
     tb_cocotb = False
     if cocotb_files and not tb_files_ordered:
@@ -830,6 +867,8 @@ def analyze_vhdl(
     lang_settings: dict[str, Any] = {}
     if vhdl_2008:
         lang_settings["vhdl"] = {"standard": "2008"}
+    elif make_info and make_info.vhdl_standard:
+        lang_settings["vhdl"] = {"standard": make_info.vhdl_standard}
 
     return ImportCandidate(
         name=design_name,

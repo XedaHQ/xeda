@@ -8,6 +8,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -46,6 +47,26 @@ class MakeProbeResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def _run_with_timeout(
+    cmd: Sequence[str], *, cwd: Path, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    timed_out = threading.Event()
+    timer = threading.Timer(timeout, timed_out.set)
+    timer.daemon = True
+    timer.start()
+    try:
+        return run_child(
+            list(cmd),
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            canceled=timed_out.is_set,
+        )
+    finally:
+        timer.cancel()
+
+
 def probe_makefile(
     makefile: Path,
     *,
@@ -69,12 +90,9 @@ def probe_makefile(
             fh.write("\n".join(lines) + "\n")
 
         try:
-            proc = run_child(
+            proc = _run_with_timeout(
                 [make_bin, "-s", "-f", makefile.name, "-f", str(query_mk), "__xeda_dump_vars__"],
                 cwd=make_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
                 timeout=timeout,
             )
             if proc.returncode == 0:
@@ -92,12 +110,9 @@ def probe_makefile(
 
         if targets:
             try:
-                proc2 = run_child(
+                proc2 = _run_with_timeout(
                     [make_bin, "-n", "-B", "-f", makefile.name, *targets],
                     cwd=make_dir,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
                     timeout=timeout,
                 )
                 if proc2.stdout:

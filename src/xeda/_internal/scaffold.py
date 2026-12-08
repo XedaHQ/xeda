@@ -122,7 +122,7 @@ def _starter_sv_tb(name: str, clk: str, *, verilog: bool = False) -> tuple[str, 
         f"    );\n\n"
         f"    always #5 {clk} = ~{clk};\n\n"
         f"    initial begin\n"
-        f"        repeat (2) @(posedge {clk});\n"
+        f"        repeat (2) @(negedge {clk});\n"
         f"        rst = 0;\n"
         f"        en = 1;\n"
         f"        repeat (4) @(posedge {clk});\n"
@@ -212,21 +212,22 @@ def _starter_vhdl_tb(name: str, clk: str) -> tuple[str, str]:
 
 
 def _starter_cocotb(name: str, clk: str) -> tuple[str, str]:
+    clk_ref = f"dut.{clk}" if clk.isidentifier() else f"dut[{clk!r}]"
     py = (
         f"import cocotb\n"
         f"from cocotb.clock import Clock\n"
         f"from cocotb.triggers import RisingEdge\n\n\n"
         f"@cocotb.test()\n"
         f"async def test_{name}_counts(dut):\n"
-        f'    cocotb.start_soon(Clock(dut.{clk}, 10, unit="ns").start())\n'
+        f'    cocotb.start_soon(Clock({clk_ref}, 10, unit="ns").start())\n'
         f"    dut.rst.value = 1\n"
         f"    dut.en.value = 0\n"
-        f"    await RisingEdge(dut.{clk})\n"
+        f"    await RisingEdge({clk_ref})\n"
         f"    dut.rst.value = 0\n"
         f"    dut.en.value = 1\n"
         f"    for _ in range(4):\n"
-        f"        await RisingEdge(dut.{clk})\n"
-        f"    await RisingEdge(dut.{clk})\n"
+        f"        await RisingEdge({clk_ref})\n"
+        f"    await RisingEdge({clk_ref})\n"
         f"    assert int(dut.count.value) >= 4\n"
     )
     return f"tb/test_{name}.py", py

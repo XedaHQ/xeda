@@ -127,14 +127,21 @@ def add_import_command(
             sys.exit(2)
 
         target = path if path is not None else Path.cwd()
-        report = analyze_path(
-            target,
-            project_mode=project or single_file,
-            single_file=single_file,
-            name=name,
-            probe_make=probe_make,
-            make_targets=make_targets,
-        )
+        try:
+            report = analyze_path(
+                target,
+                project_mode=project or single_file,
+                single_file=single_file,
+                name=name,
+                probe_make=probe_make,
+                make_targets=make_targets,
+            )
+        except OSError as exc:
+            if json_flag:
+                emit_structured(failure_document("read_failed", str(exc)), "json")
+            else:
+                click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
 
         if not report.candidates:
             msg = f"No HDL sources found under {report.root}."

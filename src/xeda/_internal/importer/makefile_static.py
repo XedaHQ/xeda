@@ -23,6 +23,9 @@ _ASSIGN_RE = re.compile(
 _INCLUDE_RE = re.compile(r"^(-?include|sinclude)\s+(.+)$")
 _COND_IFDEF_RE = re.compile(r"^(?:else\s+)?(ifdef|ifndef)\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*$")
 _COND_IFEQ_RE = re.compile(r"^(?:else\s+)?(ifeq|ifneq)\s*\((.*)\)\s*$")
+_COND_IFEQ_QUOTED_RE = re.compile(
+    r"""^(?:else\s+)?(ifeq|ifneq)\s+(?:"([^"]*)"|'([^']*)')\s+(?:"([^"]*)"|'([^']*)')\s*$"""
+)
 _VAR_REF_RE = re.compile(r"\$\(([^()$]+)\)|\$\{([^${}]+)\}")
 _BUILTIN_MAKE_FUNCS = frozenset(
     {
@@ -255,6 +258,16 @@ def _parse_makefile_file(
                 eq = lhs_clean == rhs_clean
                 return is_else, (eq if kw == "ifeq" else not eq)
             return is_else, False
+        m_ifeq_q = _COND_IFEQ_QUOTED_RE.match(line_text)
+        if m_ifeq_q:
+            is_else = line_text.startswith("else")
+            kw = m_ifeq_q.group(1)
+            lhs = m_ifeq_q.group(2) if m_ifeq_q.group(2) is not None else (m_ifeq_q.group(3) or "")
+            rhs = m_ifeq_q.group(4) if m_ifeq_q.group(4) is not None else (m_ifeq_q.group(5) or "")
+            lhs_e, _ = _expand_expr(lhs, variables, env, curdir=curdir)
+            rhs_e, _ = _expand_expr(rhs, variables, env, curdir=curdir)
+            eq = _VAR_REF_RE.sub("", lhs_e) == _VAR_REF_RE.sub("", rhs_e)
+            return is_else, (eq if kw == "ifeq" else not eq)
         return None
 
     for line_no, line, is_recipe in _logical_lines(text):
@@ -387,7 +400,10 @@ def _extract_bsc_flags(tokens: list[str], info: StaticMakeInfo, src: Path, line_
             info.bsc_cpp = True
             arg = tokens[idx]
             idx += 1
-            sub_toks = shlex.split(arg)
+            try:
+                sub_toks = shlex.split(arg)
+            except ValueError:
+                sub_toks = arg.split()
             sub_i = 0
             while sub_i < len(sub_toks):
                 sub = sub_toks[sub_i]

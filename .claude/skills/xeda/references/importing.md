@@ -39,17 +39,22 @@ expressions during both invocations.
 
 When `xeda import --dry-run --json` reports `unresolved` items or `incomplete: true`:
 
-1. Run `xeda import <dir> --project --dry-run --json` and read each candidate's `provenance`,
-   `excluded_files`, and `unresolved` entries.
+1. Preview with `xeda import <dir> --project --dry-run --json` and inspect each candidate's
+   `provenance`, `excluded_files`, and `unresolved` entries, then write the files with
+   `xeda import <dir> --project` (or `xeda import <dir>` for a single design).
 2. Check whether an external environment variable (for example, `FLUTE` or `PDK_ROOT`) is missing.
    Ask the user before setting paths outside the repository.
 3. For mutually exclusive preprocessor variants (for example, `#ifdef OPTION1` .. `OPTION4`), put
    each macro in a separate `targets.<name>.rtl.defines` overlay and leave the base `rtl.defines`
    without that macro, because target overlays merge `defines` key-by-key.
 4. For Bluespec designs where a synthesizable wrapper and `mkTop` live in the same `.bs` or `.bsv`
-   file, place the full dependency closure in `rtl.sources`, set `rtl.top` to the synthesizable
-   wrapper, and set `tb.top` to `mkTop` with empty `tb.sources`.
-5. Run `xeda validate --all-targets --json`, then `xeda lint --all-designs --json`, then a quick
-   simulation (for example, `xeda run bsc_sim --design-name <name>`,
+   file, place the full dependency closure in `rtl.sources` with that shared top file last, set
+   `rtl.top` to the synthesizable wrapper, and set `tb.top` to `mkTop` with empty `tb.sources`.
+5. Hybrid imports comment out incomplete drafts in `xedaproject.yaml`. After fixing an incomplete
+   draft, uncomment its `- {file: ...}` entry in `xedaproject.yaml` (or validate and lint the
+   standalone draft file directly).
+6. Run `xeda validate --all-targets --json` and `xeda lint --all-designs --json` from `<dir>` (or
+   pass `--xedaproject <dir>/xedaproject.yaml`, or `<design.yaml>` for a standalone import), then
+   run a quick simulation (for example, `xeda run bsc_sim --design-name <name> [--target <t>]`,
    `xeda run verilator <design.yaml>`, or `xeda run ghdl_sim <design.yaml>`) to confirm the
    imported configuration.

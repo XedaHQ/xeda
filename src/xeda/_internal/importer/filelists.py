@@ -7,11 +7,39 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Mapping
 
 from .model import Provenance, UnresolvedItem
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+
+def _strip_block_comments(text: str) -> str:
+    """Replace `/* ... */` comments with spaces while preserving every newline."""
+    return _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n") or " ", text)
+
+
+def _strip_line_comment(line: str) -> str:
+    """Strip `#` or `//` trailing comments outside quotes and backslash escapes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == "#" or (ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/"):
+                return line[:idx]
+    return line
 
 
 @dataclass
@@ -32,13 +60,14 @@ def _expand_vars(
     source: Path,
     line_no: int,
     unresolved: list[UnresolvedItem],
+    env: Mapping[str, str],
 ) -> tuple[str, bool]:
     had_unresolved = False
 
     def _repl(match: re.Match[str]) -> str:
         nonlocal had_unresolved
         var = match.group(1) or match.group(2)
-        val = os.environ.get(var)
+        val = env.get(var)
         if val is None:
             had_unresolved = True
             unresolved.append(
@@ -60,22 +89,25 @@ def parse_filelist(
     path: Path,
     *,
     base_dir: Path | None = None,
-    _visited: set[Path] | None = None,
+    env: Mapping[str, str] | None = None,
+    _visited: set[tuple[Path, Path]] | None = None,
 ) -> FilelistInfo:
     """Parse a `.f` / `.flist` / `.vc` file without executing anything."""
     info = FilelistInfo()
     resolved = path.resolve()
-    visited = _visited if _visited is not None else set()
-    if resolved in visited or not resolved.is_file():
-        return info
-    visited.add(resolved)
-
     root = (base_dir or resolved.parent).resolve()
+    env_map = os.environ if env is None else env
+    visited = _visited if _visited is not None else set()
+    key = (resolved, root)
+    if key in visited or not resolved.is_file():
+        return info
+    visited.add(key)
+
     raw = resolved.read_text(encoding="utf-8", errors="replace")
-    raw = _BLOCK_COMMENT_RE.sub("", raw)
+    raw = _strip_block_comments(raw)
 
     for line_no, raw_line in enumerate(raw.splitlines(), start=1):
-        line = re.sub(r"(?://|#).*$", "", raw_line).strip()
+        line = _strip_line_comment(raw_line).strip()
         if not line:
             continue
         try:
@@ -93,7 +125,11 @@ def parse_filelist(
                     if not item:
                         continue
                     expanded, bad = _expand_vars(
-                        item, source=resolved, line_no=line_no, unresolved=info.unresolved
+                        item,
+                        source=resolved,
+                        line_no=line_no,
+                        unresolved=info.unresolved,
+                        env=env_map,
                     )
                     if not bad:
                         inc = (root / expanded).resolve()
@@ -109,7 +145,11 @@ def parse_filelist(
                     if not item:
                         continue
                     expanded, bad = _expand_vars(
-                        item, source=resolved, line_no=line_no, unresolved=info.unresolved
+                        item,
+                        source=resolved,
+                        line_no=line_no,
+                        unresolved=info.unresolved,
+                        env=env_map,
                     )
                     if bad:
                         continue
@@ -125,7 +165,11 @@ def parse_filelist(
 
             if tok in ("-I", "+incdir") and idx < len(tokens):
                 expanded, bad = _expand_vars(
-                    tokens[idx], source=resolved, line_no=line_no, unresolved=info.unresolved
+                    tokens[idx],
+                    source=resolved,
+                    line_no=line_no,
+                    unresolved=info.unresolved,
+                    env=env_map,
                 )
                 idx += 1
                 if not bad:
@@ -136,7 +180,11 @@ def parse_filelist(
 
             if tok.startswith("-I") and len(tok) > 2:
                 expanded, bad = _expand_vars(
-                    tok[2:], source=resolved, line_no=line_no, unresolved=info.unresolved
+                    tok[2:],
+                    source=resolved,
+                    line_no=line_no,
+                    unresolved=info.unresolved,
+                    env=env_map,
                 )
                 if not bad:
                     inc = (root / expanded).resolve()
@@ -146,7 +194,11 @@ def parse_filelist(
 
             if tok == "-D" and idx < len(tokens):
                 item, bad = _expand_vars(
-                    tokens[idx], source=resolved, line_no=line_no, unresolved=info.unresolved
+                    tokens[idx],
+                    source=resolved,
+                    line_no=line_no,
+                    unresolved=info.unresolved,
+                    env=env_map,
                 )
                 idx += 1
                 if not bad:
@@ -159,7 +211,11 @@ def parse_filelist(
 
             if tok.startswith("-D") and len(tok) > 2:
                 item, bad = _expand_vars(
-                    tok[2:], source=resolved, line_no=line_no, unresolved=info.unresolved
+                    tok[2:],
+                    source=resolved,
+                    line_no=line_no,
+                    unresolved=info.unresolved,
+                    env=env_map,
                 )
                 if not bad:
                     if "=" in item:
@@ -173,7 +229,11 @@ def parse_filelist(
                 nested_raw = tokens[idx]
                 idx += 1
                 expanded, bad = _expand_vars(
-                    nested_raw, source=resolved, line_no=line_no, unresolved=info.unresolved
+                    nested_raw,
+                    source=resolved,
+                    line_no=line_no,
+                    unresolved=info.unresolved,
+                    env=env_map,
                 )
                 if not bad:
                     nested_base = resolved.parent if tok == "-F" else root
@@ -192,6 +252,7 @@ def parse_filelist(
                     sub = parse_filelist(
                         nested_path,
                         base_dir=nested_path.parent if tok == "-F" else root,
+                        env=env_map,
                         _visited=visited,
                     )
                     for f in sub.files:
@@ -210,7 +271,11 @@ def parse_filelist(
 
             if tok in ("-y", "-v") and idx < len(tokens):
                 expanded, bad = _expand_vars(
-                    tokens[idx], source=resolved, line_no=line_no, unresolved=info.unresolved
+                    tokens[idx],
+                    source=resolved,
+                    line_no=line_no,
+                    unresolved=info.unresolved,
+                    env=env_map,
                 )
                 idx += 1
                 if not bad:
@@ -225,7 +290,11 @@ def parse_filelist(
                 continue
 
             expanded, bad = _expand_vars(
-                tok, source=resolved, line_no=line_no, unresolved=info.unresolved
+                tok,
+                source=resolved,
+                line_no=line_no,
+                unresolved=info.unresolved,
+                env=env_map,
             )
             if not bad:
                 f = (root / expanded).resolve()
