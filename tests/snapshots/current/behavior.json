@@ -627,6 +627,470 @@
         }
       }
     },
+    "xeda import": {
+      "arguments": [
+        {
+          "default": null,
+          "name": "path",
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": true,
+            "exists": true,
+            "file_okay": false,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": false,
+          "type": "directory"
+        }
+      ],
+      "options": {
+        "dry_run": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--dry-run"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--force"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "json_flag": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--json"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "make_targets": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": true,
+          "names": [
+            "--make-target"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "name": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--name"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "probe_make": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--probe-make"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "project": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--project"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "register_in": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--register-in"
+          ],
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": false,
+            "exists": false,
+            "file_okay": true,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": false,
+          "secondary_names": [],
+          "type": "file"
+        },
+        "single_file": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--single-file"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        }
+      }
+    },
+    "xeda init": {
+      "arguments": [
+        {
+          "default": null,
+          "name": "directory",
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": true,
+            "exists": false,
+            "file_okay": false,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": false,
+          "type": "directory"
+        }
+      ],
+      "options": {
+        "board": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--board"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "clock": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--clock"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "dry_run": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--dry-run"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--force"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "json_flag": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--json"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "lang": {
+          "case_sensitive": true,
+          "choices": [
+            "sv",
+            "verilog",
+            "vhdl",
+            "bsv",
+            "bh"
+          ],
+          "default": "sv",
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--lang"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "choice"
+        },
+        "name": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--name"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "platform": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--platform"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "project": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--project"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "tb": {
+          "case_sensitive": true,
+          "choices": [
+            "auto",
+            "hdl",
+            "cocotb",
+            "bsc",
+            "none"
+          ],
+          "default": "auto",
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--tb"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "choice"
+        },
+        "with_skill": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--with-skill"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        }
+      }
+    },
+    "xeda lint": {
+      "arguments": [
+        {
+          "default": null,
+          "name": "design_file",
+          "nargs": 1,
+          "required": false,
+          "type": "text"
+        }
+      ],
+      "options": {
+        "all_designs": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--all-designs"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "design_name": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--design-name"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "include_tb": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--tb"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "json_flag": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--json"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "target": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--target"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "tool": {
+          "case_sensitive": true,
+          "choices": [
+            "auto",
+            "bsc",
+            "verilator",
+            "slang",
+            "nvc",
+            "ghdl"
+          ],
+          "default": "auto",
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--tool"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "choice"
+        },
+        "werror": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--werror"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "xedaproject": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--xedaproject"
+          ],
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": false,
+            "exists": false,
+            "file_okay": true,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": false,
+          "secondary_names": [],
+          "type": "file"
+        }
+      }
+    },
     "xeda list-boards": {
       "arguments": [],
       "options": {
@@ -662,6 +1126,66 @@
           "required": false,
           "secondary_names": [],
           "type": "choice"
+        }
+      }
+    },
+    "xeda list-designs": {
+      "arguments": [],
+      "options": {
+        "json_flag": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--json"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "output_format": {
+          "case_sensitive": true,
+          "choices": [
+            "table",
+            "json",
+            "jsonl",
+            "yaml"
+          ],
+          "default": "table",
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--format"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "choice"
+        },
+        "xedaproject": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--xedaproject"
+          ],
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": false,
+            "exists": false,
+            "file_okay": true,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": false,
+          "secondary_names": [],
+          "type": "file"
         }
       }
     },
@@ -902,6 +1426,187 @@
           "required": false,
           "secondary_names": [],
           "type": "choice"
+        }
+      }
+    },
+    "xeda new": {
+      "arguments": [
+        {
+          "default": null,
+          "name": "directory",
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": true,
+            "exists": false,
+            "file_okay": false,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": true,
+          "type": "directory"
+        }
+      ],
+      "options": {
+        "board": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--board"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "clock": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--clock"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "dry_run": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--dry-run"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "force": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--force"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "json_flag": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--json"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "lang": {
+          "case_sensitive": true,
+          "choices": [
+            "sv",
+            "verilog",
+            "vhdl",
+            "bsv",
+            "bh"
+          ],
+          "default": "sv",
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--lang"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "choice"
+        },
+        "name": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--name"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "platform": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--platform"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "project": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--project"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "tb": {
+          "case_sensitive": true,
+          "choices": [
+            "auto",
+            "hdl",
+            "cocotb",
+            "bsc",
+            "none"
+          ],
+          "default": "auto",
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--tb"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "choice"
+        },
+        "with_skill": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--with-skill"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
         }
       }
     },
@@ -2687,6 +3392,95 @@
           "required": false,
           "secondary_names": [],
           "type": "text"
+        }
+      }
+    },
+    "xeda validate": {
+      "arguments": [
+        {
+          "default": null,
+          "name": "design_file",
+          "nargs": 1,
+          "required": false,
+          "type": "text"
+        }
+      ],
+      "options": {
+        "all_targets": {
+          "default": true,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--all-targets"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [
+            "--no-all-targets"
+          ],
+          "type": "boolean"
+        },
+        "design_name": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--design-name"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "json_flag": {
+          "default": false,
+          "flag": true,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--json"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "boolean"
+        },
+        "target": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--target"
+          ],
+          "nargs": 1,
+          "required": false,
+          "secondary_names": [],
+          "type": "text"
+        },
+        "xedaproject": {
+          "default": null,
+          "flag": false,
+          "hidden": false,
+          "multiple": false,
+          "names": [
+            "--xedaproject"
+          ],
+          "nargs": 1,
+          "path": {
+            "allow_dash": false,
+            "dir_okay": false,
+            "exists": false,
+            "file_okay": true,
+            "readable": true,
+            "resolve_path": false,
+            "writable": false
+          },
+          "required": false,
+          "secondary_names": [],
+          "type": "file"
         }
       }
     }

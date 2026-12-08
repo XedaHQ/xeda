@@ -2896,6 +2896,16 @@ REVIEWED_WRITES = [
         'with os.fdopen(descriptor, "wb") as out:',
         "the remote sync: the temporary file that was just created exclusively",
     ),
+    (
+        "lint/adapters.py",
+        "os.symlink(item, staged_dir / item.name)",
+        "`xeda lint`: stages read-only source symlinks inside a fresh `TemporaryDirectory`",
+    ),
+    (
+        "lint/adapters.py",
+        "os.symlink(real, link)",
+        "`xeda lint`: stages read-only source symlinks inside a fresh `TemporaryDirectory`",
+    ),
 ]
 
 

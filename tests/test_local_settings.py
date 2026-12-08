@@ -687,6 +687,7 @@ def test_only_the_command_line_and_local_settings_look_for_the_private_files():
         "local_settings.py",
         "cli.py",
         "cli_types.py",
+        "lint/cli.py",
         "remote/commands.py",
         "remote/profile.py",
     }

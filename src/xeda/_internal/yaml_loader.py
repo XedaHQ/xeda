@@ -113,6 +113,58 @@ def load_yaml(path: str | Path) -> Any:
         return yaml.load(stream, Loader=_CoreLoader)
 
 
+def _collect_node_positions(
+    node: yaml.Node | None,
+    prefix: str,
+    positions: dict[str, tuple[int, int]],
+) -> None:
+    """Record 1-based `(line, column)` start positions for dotted YAML key paths."""
+    if isinstance(node, MappingNode):
+        for key_node, value_node in node.value:
+            if not isinstance(key_node, ScalarNode):
+                continue
+            key = str(key_node.value)
+            mark = key_node.start_mark
+            pos = (mark.line + 1, mark.column + 1)
+            full = f"{prefix}.{key}" if prefix else key
+            # Real keys take precedence over synthetic parents created by earlier dotted keys.
+            positions[full] = pos
+            # Expand dotted keys (`clock.port`) so lookups for parent or leaf paths both hit.
+            if "." in key:
+                parts = key.split(".")
+                running = prefix
+                for idx, part in enumerate(parts):
+                    running = f"{running}.{part}" if running else part
+                    if idx == len(parts) - 1:
+                        positions[running] = pos
+                    else:
+                        positions.setdefault(running, pos)
+                _collect_node_positions(value_node, running, positions)
+            else:
+                _collect_node_positions(value_node, full, positions)
+    elif isinstance(node, SequenceNode):
+        for index, item in enumerate(node.value):
+            item_path = f"{prefix}.{index}" if prefix else str(index)
+            mark = item.start_mark
+            positions.setdefault(item_path, (mark.line + 1, mark.column + 1))
+            _collect_node_positions(item, item_path, positions)
+
+
+def yaml_key_positions(path: str | Path) -> dict[str, tuple[int, int]]:
+    """Return a map from dotted YAML key path to 1-based `(line, column)` for `path`.
+
+    Returns an empty mapping if `path` cannot be composed as YAML.
+    """
+    positions: dict[str, tuple[int, int]] = {}
+    try:
+        with Path(path).open("rb") as stream:
+            root = yaml.compose(stream, Loader=_CoreLoader)
+    except (OSError, yaml.YAMLError):
+        return positions
+    _collect_node_positions(root, "", positions)
+    return positions
+
+
 def yaml_error_position(e: yaml.MarkedYAMLError) -> tuple[str, int | None, int | None]:
     """Return `(message, line, column)` for a YAML error, with a 1-based line and column.
 

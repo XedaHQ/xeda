@@ -625,7 +625,13 @@ class BscFlow(Flow, metaclass=ABCMeta):
     #: place of bsc's names (`rewrite_paths`). The console and the logs keep bsc's own text.
     _real_paths: Mapping[str, str] = MappingProxyType({})
 
-    artifacts_description = describe_artifacts("log")
+    artifacts_description = describe_artifacts(
+        "log",
+        schedule=ArtifactSpec(
+            "The rule schedule that bsc wrote for the top module (`<top>.sched`).",
+            "when `show_schedule` is true and bsc wrote the schedule file",
+        ),
+    )
 
     #: The name of the setting for the output directory, which every run empties of generated
     #: modules before it compiles.
@@ -1639,6 +1645,17 @@ class BscFlow(Flow, metaclass=ABCMeta):
             hint = _hint(shown, cpp=bool(getattr(self.settings, "cpp", False)))
             raise error.with_message(f"bsc reported: {' | '.join(shown)}{more}{hint}") from error
 
+    def _record_schedule_artifact(self, top: str) -> None:
+        """Register `<info_dir>/<top>.sched` as the `schedule` artifact when written in this run."""
+        ss = self.settings
+        assert isinstance(ss, BscFlow.Settings)
+        if not ss.show_schedule:
+            return
+        info_dir = self.run_file(ss.info_dir or ss.bobj_dir)
+        sched = self.report_file(info_dir / f"{top}.sched", optional=True)
+        if sched is not None:
+            self.artifacts.schedule = str(sched)
+
     def _top_file(self, sources: list[Source], what: str) -> Path:
         """Return the staged name of the file that holds the top module: the last Bluespec
         source."""
@@ -1824,6 +1841,7 @@ class Bsc(BscFlow):
             *ss.extra_flags,
         ]
         self._compile("verilog", sources, top, top_file, flags)
+        self._record_schedule_artifact(top)
 
         # Read the path with the compile's own path flags, because `extra_flags` may add a
         # `-vsearch`.
@@ -2060,6 +2078,10 @@ class BscSim(BscFlow, SimFlow):
         **program_logs("c++", "cc", when="when the simulator needs the compiler"),
         simulator=ArtifactSpec(
             "The simulation program that bsc links.", "when the compilation and link succeed"
+        ),
+        schedule=ArtifactSpec(
+            "The rule schedule that bsc wrote for the top module (`<top>.sched`).",
+            "when `show_schedule` is true and bsc wrote the schedule file",
         ),
     )
 
@@ -2460,6 +2482,7 @@ class BscSim(BscFlow, SimFlow):
             build_end_monitor(self, self.bsc)
         _check_link_paths([*path_flags, *link_flags, executable, *link_files])
         self._compile(backend, sources, tb_top, top_file, flags)
+        self._record_schedule_artifact(tb_top)
         if not bluesim:
             self._require_empty_interface(tb_top, sim_dir, bluesim)
 

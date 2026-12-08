@@ -1,0 +1,273 @@
+"""Tests for `xeda import` static analysis, Makefile/filelist parsing, and YAML emission."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from xeda import Design, Project
+from xeda._internal.cli import cli
+from xeda._internal.importer import analyze_path, emit_import
+from xeda._internal.importer.filelists import parse_filelist
+from xeda._internal.importer.makefile_static import parse_makefile_static
+
+
+def test_makefile_static_else_ifeq_and_no_shell_exec(tmp_path: Path) -> None:
+    marker = tmp_path / "should_not_exist"
+    inc = tmp_path / "common.mk"
+    inc.write_text(
+        "ifeq ($(TOPLANG),BSV)\n"
+        "TOPFILE = src/Top.bsv\n"
+        "else ifeq ($(TOPLANG),BH)\n"
+        "TOPFILE = src/Top.bs\n"
+        "else\n"
+        "TOPFILE = src/Top.BAD\n"
+        "endif\n"
+        "BSC_COMP_FLAGS = -cpp $(BSC_COMP_FLAG1)\n",
+        encoding="utf-8",
+    )
+    mk = tmp_path / "Makefile"
+    mk.write_text(
+        f"TOPLANG = BH\n" f"BAD := $(shell touch {marker})\n" f"include common.mk\n",
+        encoding="utf-8",
+    )
+    info = parse_makefile_static(mk, env={})
+    assert info.bsc_top_file == "src/Top.bs"
+    assert info.bsc_cpp is True
+    assert not marker.exists()
+    assert not info.unresolved
+
+
+def test_filelist_parser_nested_incdir_define_and_unresolved_env(tmp_path: Path) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "inc").mkdir()
+    (sub / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
+    (sub / "inner.f").write_text(
+        "+incdir+inc\n" "+define+FOO=1+BAR\n" "a.sv\n",
+        encoding="utf-8",
+    )
+    top_f = tmp_path / "files.f"
+    top_f.write_text(
+        "// comment\n" "-F sub/inner.f\n" "$UNSET_RTL_ROOT/missing.sv\n",
+        encoding="utf-8",
+    )
+    info = parse_filelist(top_f)
+    assert (sub / "a.sv").resolve() in info.files
+    assert (sub / "inc").resolve() in info.incdirs
+    assert info.defines == {"FOO": "1", "BAR": True}
+    assert any(u.name == "UNSET_RTL_ROOT" for u in info.unresolved)
+
+
+def test_import_bluespec_project_hybrid_and_single_file(tmp_path: Path) -> None:
+    # Build a mini multi-example Bluespec Classic repo mirroring ICFP2020 edge cases.
+    res_dir = tmp_path / "Examples" / "Resources"
+    res_dir.mkdir(parents=True)
+    (res_dir / "Utils.bs").write_text(
+        "package Utils where\nval :: Int 8\nval = 1\n", encoding="utf-8"
+    )
+    (res_dir / "Include.mk").write_text(
+        "TOPFILE = src/Top.bs\n" "TOPMODULE = mkTop\n" "BSC_PATH = src:../Resources:+\n",
+        encoding="utf-8",
+    )
+
+    # 1. Sim-only example with stray duplicate Top2.bs.
+    eg1 = tmp_path / "Examples" / "Eg01_Hello"
+    (eg1 / "src").mkdir(parents=True)
+    (eg1 / "Makefile").write_text("include ../Resources/Include.mk\n", encoding="utf-8")
+    (eg1 / "src" / "Top.bs").write_text(
+        "package Top where\n"
+        "{-# verilog mkTop #-}\n"
+        "mkTop :: Module Empty\n"
+        "mkTop = module\n"
+        '  rules "r": when True ==> $finish 0\n',
+        encoding="utf-8",
+    )
+    (eg1 / "src" / "Top2.bs").write_text("package Top where\nbroken\n", encoding="utf-8")
+
+    # 2. Shared RTL + TB file with #ifdef OPTION1 / OPTION2 variants.
+    eg2 = tmp_path / "Examples" / "Eg02_Sort"
+    (eg2 / "src").mkdir(parents=True)
+    (eg2 / "Makefile").write_text(
+        "BSC_COMP_FLAG1 = -Xcpp '-D OPTION1'\n"
+        "BSC_COMP_FLAGS = -cpp $(BSC_COMP_FLAG1) $(BSC_COMP_FLAG2)\n"
+        "include ../Resources/Include.mk\n",
+        encoding="utf-8",
+    )
+    (eg2 / "src" / "Sort.bs").write_text(
+        "package Sort where\n"
+        "import Utils\n"
+        "#ifdef OPTION1\n"
+        "x :: Int 8\nx = val\n"
+        "#elif defined(OPTION2)\n"
+        "x :: Int 8\nx = val + 1\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+    (eg2 / "src" / "Top.bs").write_text(
+        "package Top where\n"
+        "import Sort\n"
+        "{-# verilog mkSort_nt #-}\n"
+        "mkSort_nt :: Module (Reg (Int 8))\n"
+        "mkSort_nt = mkReg x\n"
+        "{-# verilog mkTop #-}\n"
+        "mkTop :: Module Empty\n"
+        "mkTop = module\n"
+        '  rules "r": when True ==> $finish 0\n',
+        encoding="utf-8",
+    )
+
+    # 3. Incomplete example with unresolved external FLUTE dependency.
+    eg3 = tmp_path / "Examples" / "Eg03_Flute"
+    (eg3 / "src").mkdir(parents=True)
+    (eg3 / "Makefile").write_text(
+        "REPO ?= $(FLUTE)\n" "BSC_PATH = src:$(REPO)/src_Core:+\n" "TOPFILE = src/Top.bs\n",
+        encoding="utf-8",
+    )
+    (eg3 / "src" / "Top.bs").write_text(
+        "package Top where\n"
+        "import Semi_FIFOF\n"
+        "{-# verilog mkTop #-}\n"
+        "mkTop :: Module Empty\n"
+        "mkTop = module\n"
+        '  rules "r": when True ==> $finish 0\n',
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    # Dry-run JSON first.
+    dry = runner.invoke(cli, ["import", str(tmp_path), "--project", "--dry-run", "--json"])
+    assert dry.exit_code == 0, dry.output
+    doc = json.loads(dry.output)
+    assert doc["schema_version"] == 1
+    assert doc["dry_run"] is True
+    assert not (tmp_path / "xedaproject.yaml").exists()
+
+    by_name = {c["name"]: c for c in doc["candidates"]}
+    assert by_name["eg01_hello"]["incomplete"] is False
+    assert by_name["eg01_hello"]["rtl"]["sources"] == ["src/Top.bs"]
+    assert by_name["eg01_hello"]["tb"]["top"] == "mkTop"
+    assert any(ex["file"] == "src/Top2.bs" for ex in by_name["eg01_hello"]["excluded_files"])
+
+    assert by_name["eg02_sort"]["incomplete"] is False
+    assert by_name["eg02_sort"]["rtl"]["top"] == "mkSort_nt"
+    assert by_name["eg02_sort"]["tb"]["top"] == "mkTop"
+    assert by_name["eg02_sort"]["tb"]["sources"] == []
+    assert by_name["eg02_sort"]["rtl"]["sources"] == [
+        "../Resources/Utils.bs",
+        "src/Sort.bs",
+        "src/Top.bs",
+    ]
+    assert by_name["eg02_sort"]["flows"]["bsc"]["cpp"] is True
+    assert set(by_name["eg02_sort"]["targets"]) == {"option1", "option2"}
+    assert by_name["eg02_sort"]["rtl"]["defines"] == {}
+
+    assert by_name["eg03_flute"]["incomplete"] is True
+    assert any(u["name"] == "FLUTE" for u in by_name["eg03_flute"]["unresolved"])
+    assert any(u["name"] == "Semi_FIFOF" for u in by_name["eg03_flute"]["unresolved"])
+
+    # Real Hybrid emit.
+    res = runner.invoke(cli, ["import", str(tmp_path), "--project", "--json"])
+    assert res.exit_code == 0, res.output
+    proj = Project.load(tmp_path / "xedaproject.yaml")
+    assert set(proj.designs) == {"eg01_hello", "eg02_sort"}
+    assert (eg3 / "eg03_flute.yaml").is_file()
+
+    # Refuses overwrite without --force.
+    again = runner.invoke(cli, ["import", str(tmp_path), "--project"])
+    assert again.exit_code != 0
+
+    # Single-file emit with --force.
+    sf = runner.invoke(cli, ["import", str(tmp_path), "--project", "--single-file", "--force"])
+    assert sf.exit_code == 0, sf.output
+    proj_sf = Project.load(tmp_path / "xedaproject.yaml")
+    assert set(proj_sf.designs) == {"eg01_hello", "eg02_sort"}
+
+
+def test_import_sv_with_filelist_and_cocotb_and_register_in(tmp_path: Path) -> None:
+    proj_root = tmp_path / "repo"
+    proj_root.mkdir()
+    proj_file = proj_root / "xedaproject.yaml"
+    proj_file.write_text("designs:\n", encoding="utf-8")
+
+    mod_dir = proj_root / "counter"
+    (mod_dir / "rtl").mkdir(parents=True)
+    (mod_dir / "tb").mkdir(parents=True)
+    (mod_dir / "rtl" / "pkg.sv").write_text("package my_pkg; endpackage\n", encoding="utf-8")
+    (mod_dir / "rtl" / "counter.sv").write_text(
+        "module counter(input logic clk, output logic q);\n"
+        "  always_ff @(posedge clk) q <= ~q;\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    (mod_dir / "tb" / "test_counter.py").write_text(
+        "import cocotb\n@cocotb.test()\nasync def test_it(dut): pass\n",
+        encoding="utf-8",
+    )
+    (mod_dir / "files.f").write_text("rtl/pkg.sv\nrtl/counter.sv\n", encoding="utf-8")
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        ["import", str(mod_dir), "--register-in", str(proj_file), "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    d = Design.load(mod_dir / "counter.yaml")
+    assert d.rtl.top == "counter"
+    assert [Path(s.file).name for s in d.rtl.sources] == ["pkg.sv", "counter.sv"]
+    assert [Path(s.file).name for s in d.tb.sources] == ["test_counter.py"]
+
+    p = Project.load(proj_file)
+    assert "counter" in p.designs
+
+
+def test_import_vhdl_topological_order_and_2008(tmp_path: Path) -> None:
+    (tmp_path / "z_pkg.vhdl").write_text(
+        "package z_pkg is\n  constant W : positive := 8;\nend package;\n", encoding="utf-8"
+    )
+    (tmp_path / "a_top.vhdl").write_text(
+        "library ieee;\nuse ieee.std_logic_1164.all;\nuse work.z_pkg.all;\n"
+        "entity a_top is port (clk : in std_logic); end entity;\n"
+        "architecture rtl of a_top is begin process(all) begin end process; end architecture;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tb_a_top.vhdl").write_text(
+        "use std.env.stop;\n"
+        "entity tb_a_top is end entity;\n"
+        "architecture sim of tb_a_top is begin\n"
+        "  u : entity work.a_top port map (clk => '0');\n"
+        "end architecture;\n",
+        encoding="utf-8",
+    )
+    report = analyze_path(tmp_path, name="vhdl_demo")
+    cand = report.candidates[0]
+    assert cand.language == "vhdl"
+    assert cand.rtl_sources == ("z_pkg.vhdl", "a_top.vhdl")
+    assert cand.rtl_top == "a_top"
+    assert cand.tb_sources == ("tb_a_top.vhdl",)
+    assert cand.tb_top == "tb_a_top"
+    assert cand.language_settings == {"vhdl": {"standard": "2008"}}
+
+    emitted = emit_import(report)
+    assert not emitted.validation_errors
+    Design.load(tmp_path / "vhdl_demo.yaml")
+
+
+def test_probe_make_requires_flag_and_warns(tmp_path: Path) -> None:
+    (tmp_path / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (tmp_path / "Makefile").write_text("TOPMODULE = top\n", encoding="utf-8")
+    runner = CliRunner()
+    bad = runner.invoke(cli, ["import", str(tmp_path), "--make-target", "sim"])
+    assert bad.exit_code == 2
+
+    if shutil.which("make") is None:
+        pytest.skip("make not installed")
+    ok = runner.invoke(cli, ["import", str(tmp_path), "--probe-make", "--dry-run", "--json"])
+    assert ok.exit_code == 0, ok.output
+    doc = json.loads(ok.output)
+    assert doc["probe_used"] is True
+    assert any("$(shell" in w for w in doc["warnings"])

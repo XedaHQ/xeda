@@ -147,6 +147,9 @@
       "artifacts": {
         "log": {
           "when": "when the flow starts its main tool"
+        },
+        "schedule": {
+          "when": "when `show_schedule` is true and bsc wrote the schedule file"
         }
       },
       "inputs": {
@@ -958,6 +961,9 @@
         },
         "log": {
           "when": "when the flow starts its main tool"
+        },
+        "schedule": {
+          "when": "when `show_schedule` is true and bsc wrote the schedule file"
         },
         "simulation_log": {
           "when": "when the flow starts the simulation program"
