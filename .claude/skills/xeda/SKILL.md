@@ -27,8 +27,8 @@ names, settings and result keys; do not guess them. An unknown setting is an err
 | Run | `xeda run <flow> <design> -s <flow>.KEY=VALUE --json` |
 | Search for the highest clock frequency | `xeda dse <flow> <design> --initial-frequency-low "100 MHz" --initial-frequency-high "300 MHz" --json` |
 | Remove a flow's old run directories | `xeda scrub <flow> <design> [--target NAME] --json` |
-| List designs in a project, or validate design/project YAML without running tools | `xeda list-designs --json`, `xeda validate [design] [--xedaproject FILE] --all-targets --json` |
-| Fast HDL lint (`bsc`, `verilator`, `slang`, `nvc`, `ghdl`) | `xeda lint [file] [--all-designs] [--tb] [--werror] --json` |
+| Fast HDL lint (`bsc`, `verilator`, `slang`, `nvc`, `ghdl`) | `xeda lint [DESIGN] [--all-designs] [--tb] [--werror] --json` |
+| List designs in a project, or validate design/project YAML without running tools | `xeda list-designs --json`, `xeda validate [DESIGN] [--xedaproject FILE] --all-targets --json` |
 | Create a starter design/project, or import an existing HDL repo | `xeda new <dir> --lang sv --json`, `xeda import <dir> --project --dry-run --json` (see `references/importing.md`) |
 
 Query commands take `--format {table,json,jsonl,yaml}` (`design-schema`: `json`, `yaml`); `--json` is

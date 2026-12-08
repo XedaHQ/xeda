@@ -8,14 +8,14 @@ files, and run fast linting.
 | Task | Command |
 | --- | --- |
 | Create a new design from scratch | `xeda new <dir> --lang {sv,verilog,vhdl,bsv,bh} [--project] [--board BOARD] [--platform PLATFORM] [--with-skill]` |
-| Initialize Xeda in an empty directory | `xeda init [dir] --lang {sv,verilog,vhdl,bsv,bh}` |
-| Preview an import without writing files | `xeda import [dir] [--project] --dry-run --json` |
+| Initialize Xeda in an empty directory | `xeda init [DIR] --lang {sv,verilog,vhdl,bsv,bh}` |
+| Preview an import without writing files | `xeda import [DIR] [--project] --dry-run --json` |
 | Import a multi-design repo (hybrid layout) | `xeda import <dir> --project` |
 | Import into one inline `xedaproject.yaml` | `xeda import <dir> --project --single-file` |
 | Import one subfolder and register it | `xeda import <subdir> --register-in xedaproject.yaml` |
 | List all designs in a project | `xeda list-designs [--json]` |
-| Validate a design or project (no EDA tool) | `xeda validate [design] [--xedaproject FILE] [--all-targets] [--json]` |
-| Fast IDE-friendly HDL lint | `xeda lint [file] [--all-designs] [--tb] [--werror] [--json]` |
+| Validate a design or project (no EDA tool) | `xeda validate [DESIGN] [--xedaproject FILE] [--all-targets] [--json]` |
+| Fast IDE-friendly HDL lint | `xeda lint [DESIGN] [--all-designs] [--tb] [--werror] [--json]` |
 
 ## Three-tier import workflow
 
