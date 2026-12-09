@@ -2,20 +2,95 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..utils import replacing_file
 from .model import ImportCandidate, ImportReport
 
 _YAML_SPECIAL_RE = re.compile(
-    r"^(?:true|false|null|~|[-+]?(?:0|[1-9][0-9]*)|0o[0-7]+|0x[0-9a-fA-F]+|"
+    r"^(?:true|false|yes|no|on|off|null|~|[-+]?(?:0|[1-9][0-9]*)|0o[0-7]+|0x[0-9a-fA-F]+|"
     r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|nan))$",
     re.IGNORECASE,
 )
+
+_REGISTER_LOCKS_GUARD = threading.Lock()
+_REGISTER_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _REGISTER_LOCKS_GUARD:
+        lock = _REGISTER_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _REGISTER_LOCKS[resolved] = lock
+        return lock
+
+
+def _is_yaml_control_char(ch: str) -> bool:
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F or ch in ("\u2028", "\u2029")
+
+
+def _yaml_str(val: str) -> str:
+    """Always double-quote and escape `val` as a YAML 1.2 string scalar."""
+    out: list[str] = []
+    for ch in val:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif _is_yaml_control_char(ch):
+            code = ord(ch)
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            else:
+                out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return f'"{"".join(out)}"'
+
+
+_YAML_INDICATOR_PREFIXES = frozenset("-?:,[]{}#&*!|>'\"%@`")
+
+
+def _needs_yaml_quoting(s: str, *, is_key: bool = False) -> bool:
+    if not s or s != s.strip():
+        return True
+    if _YAML_SPECIAL_RE.match(s) or s == "<<":
+        return True
+    digits = s[1:] if s.startswith(("+", "-")) else s
+    if len(digits) > 1 and digits.startswith("0") and digits[1:].isdigit():
+        return True
+    if s[0] in _YAML_INDICATOR_PREFIXES:
+        return True
+    if any(_is_yaml_control_char(ch) for ch in s):
+        return True
+    special_chars = (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n", "\t")
+    if any(ch in s for ch in special_chars):
+        return True
+    if is_key and "." in s:
+        return True
+    return False
+
+
+def _yaml_key(key: str) -> str:
+    """Quote a YAML mapping key when it could parse as non-string or contains special syntax."""
+    return _yaml_str(key) if _needs_yaml_quoting(key, is_key=True) else key
 
 
 def _yaml_scalar(val: Any) -> str:
@@ -24,26 +99,24 @@ def _yaml_scalar(val: Any) -> str:
     if isinstance(val, (int, float)):
         return str(val)
     s = str(val)
-    if (
-        not s
-        or s != s.strip()
-        or _YAML_SPECIAL_RE.match(s)
-        or any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n", "\t"))
-    ):
-        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    return s
+    return _yaml_str(s) if _needs_yaml_quoting(s) else s
 
 
 def _render_mapping(lines: list[str], data: dict[str, Any], indent: int) -> None:
     pad = " " * indent
-    for key, val in data.items():
+    for raw_key, val in data.items():
+        key = _yaml_key(str(raw_key))
         if isinstance(val, dict):
             if not val:
                 continue
             if len(val) == 1:
-                sub_k, sub_v = next(iter(val.items()))
-                if not isinstance(sub_v, (dict, list)):
+                sub_raw, sub_v = next(iter(val.items()))
+                sub_k = _yaml_key(str(sub_raw))
+                if (
+                    not isinstance(sub_v, (dict, list))
+                    and not key.startswith('"')
+                    and not sub_k.startswith('"')
+                ):
                     lines.append(f"{pad}{key}.{sub_k}: {_yaml_scalar(sub_v)}")
                     continue
             lines.append(f"{pad}{key}:")
@@ -73,11 +146,11 @@ def render_design_yaml(cand: ImportCandidate, *, include_header_comments: bool =
             for path, reason in cand.excluded_files:
                 lines.append(f"#   - {path}: {reason}")
 
-    lines.append(f"name: {cand.name}")
+    lines.append(f"name: {_yaml_scalar(cand.name)}")
     if cand.description:
-        lines.append(f"description: {_yaml_scalar(cand.description)}")
+        lines.append(f"description: {_yaml_str(cand.description)}")
     else:
-        lines.append(f"description: Imported {cand.language.upper()} design.")
+        lines.append(f"description: {_yaml_str(f'Imported {cand.language.upper()} design.')}")
 
     if cand.language_settings:
         _render_mapping(lines, {"language": cand.language_settings}, 0)
@@ -86,37 +159,44 @@ def render_design_yaml(cand: ImportCandidate, *, include_header_comments: bool =
     if cand.rtl_sources:
         lines.append("  sources:")
         for src in cand.rtl_sources:
-            lines.append(f'    - "{src}"')
+            lines.append(f"    - {_yaml_str(src)}")
     else:
         lines.append("  sources: []")
     if cand.rtl_top:
-        lines.append(f"  top: {cand.rtl_top}")
+        lines.append(f"  top: {_yaml_scalar(cand.rtl_top)}")
     if cand.rtl_defines:
         lines.append("  defines:")
         _render_mapping(lines, cand.rtl_defines, 4)
-    if cand.rtl_includes:
-        lines.append("  includes:")
-        for inc in cand.rtl_includes:
-            lines.append(f'    - "{inc}"')
     if cand.rtl_clock_port:
         note = "  # inferred" if cand.rtl_clock_inferred else ""
-        lines.append(f"  clock.port: {cand.rtl_clock_port}{note}")
+        lines.append(f"  clock.port: {_yaml_scalar(cand.rtl_clock_port)}{note}")
 
     if cand.tb_sources or cand.tb_top or cand.tb_defines:
         lines.append("tb:")
         if cand.tb_sources:
             lines.append("  sources:")
             for src in cand.tb_sources:
-                lines.append(f'    - "{src}"')
+                lines.append(f"    - {_yaml_str(src)}")
         if cand.tb_top:
-            lines.append(f"  top: {cand.tb_top}")
+            lines.append(f"  top: {_yaml_scalar(cand.tb_top)}")
         if cand.tb_defines:
             lines.append("  defines:")
             _render_mapping(lines, cand.tb_defines, 4)
 
-    if cand.flows:
+    flows_out: dict[str, dict[str, Any]] = {k: dict(v) for k, v in cand.flows.items()}
+    # Xeda declares SV/Verilog include directories on flow settings (`include_dirs`), not `rtl`.
+    if cand.rtl_includes and cand.language in ("sv", "verilog"):
+        inc_list = list(cand.rtl_includes)
+        for flow_name in ("verilator", "iverilog"):
+            existing_inc = list(flows_out.setdefault(flow_name, {}).get("include_dirs") or [])
+            for inc in inc_list:
+                if inc not in existing_inc:
+                    existing_inc.append(inc)
+            flows_out[flow_name]["include_dirs"] = existing_inc
+
+    if flows_out:
         lines.append("flows:")
-        _render_mapping(lines, cand.flows, 2)
+        _render_mapping(lines, flows_out, 2)
 
     if cand.targets:
         lines.append("targets:")
@@ -133,9 +213,9 @@ def _render_project_yaml_hybrid(report: ImportReport) -> str:
     for cand in report.candidates:
         if cand.incomplete:
             lines.append("  # Incomplete draft (unresolved external dependencies):")
-            lines.append(f"  # - {{file: {cand.design_file}}}")
+            lines.append(f"  # - {{file: {_yaml_str(cand.design_file)}}}")
         else:
-            lines.append(f"  - {{file: {cand.design_file}}}")
+            lines.append(f"  - {{file: {_yaml_str(cand.design_file)}}}")
     return "\n".join(lines) + "\n"
 
 
@@ -195,25 +275,253 @@ def plan_import_files(report: ImportReport) -> dict[str, str]:
     return files
 
 
+def _lexical_target_path(p: Path) -> Path:
+    """Resolve `p`'s parent directory while keeping its final filename (symlink-preserving)."""
+    norm = Path(os.path.normpath(p))
+    return norm.parent.resolve() / norm.name
+
+
+def _post_write_target_path(path: Path, planned_targets: set[Path]) -> Path:
+    """Follow symlinks from `path`, stopping if a hop lands on a planned replacement target."""
+    cur = _lexical_target_path(path)
+    for _ in range(40):
+        if cur in planned_targets or not cur.is_symlink():
+            return cur
+        try:
+            link_target = Path(os.readlink(cur))
+        except OSError:
+            return cur
+        next_path = link_target if link_target.is_absolute() else cur.parent / link_target
+        cur = _lexical_target_path(next_path)
+    return cur
+
+
+def _validate_and_index_project(
+    reg: Path,
+    parsed: Any,
+    *,
+    planned_all_lexical: set[Path],
+    planned_lexical_targets: dict[Path, str],
+    planned_all_names: dict[Path, str],
+) -> tuple[set[Path], dict[str, Path | None]]:
+    """Validate project YAML fields/entries and return `(existing_files, names_to_file)`."""
+    from ...errors import DesignError
+    from ..dataclass import removed_inputs_in, removed_message
+    from ..design import (
+        Design,
+        DesignValidationError,
+        _read_design_file,
+        target_name_problem,
+    )
+    from ..project import PROJECT_KEYS, REMOVED_PROJECT_KEYS
+    from ..utils import ConflictingKeys, expand_hierarchy, flows_table_problems
+
+    if not isinstance(parsed, dict) or not parsed:
+        raise OSError(
+            f"Invalid project file {reg}: top-level YAML document must be a nonempty mapping."
+        )
+
+    copy = dict(parsed)
+    entries = {"designs": copy.pop("designs")} if "designs" in copy else {}
+    try:
+        copy = expand_hierarchy(copy)
+    except ConflictingKeys as exc:
+        raise OSError(f"Invalid project file {reg}: {exc}") from exc
+    for key, replacement in REMOVED_PROJECT_KEYS.items():
+        if key in copy:
+            raise OSError(f"Invalid project file {reg}: {removed_message(key, replacement, None)}")
+    if "designs" in copy:
+        raise OSError(
+            f"Invalid project file {reg}: a dotted key cannot reach into the design entries: "
+            "write each one under `designs:`."
+        )
+    copy.update(entries)
+    unknown = [key for key in copy if key not in PROJECT_KEYS]
+    if unknown:
+        raise OSError(
+            f"Invalid project file {reg}: unknown key(s) {', '.join(repr(k) for k in unknown)}."
+        )
+    problems = flows_table_problems(copy.get("flows"))
+    if problems:
+        msg = "; ".join(f"`{k}` {p}" for k, p in problems)
+        raise OSError(f"Invalid project file {reg}: {msg}")
+    default_target = copy.get("default_target")
+    if default_target is not None and (problem := target_name_problem(default_target)):
+        raise OSError(f"Invalid project file {reg}: `default_target`: {problem}")
+    run_root = copy.get("run_root")
+    if run_root is not None and (not isinstance(run_root, str) or not run_root):
+        raise OSError(f"Invalid project file {reg}: `run_root` must be a non-empty path string.")
+
+    raw_designs = copy.get("designs")
+    if raw_designs is not None and not isinstance(raw_designs, list):
+        raise OSError(f"Invalid project file {reg}: `designs` must be a list.")
+
+    existing_files: set[Path] = set()
+    existing_names_to_file: dict[str, Path | None] = {}
+    for idx, entry in enumerate(raw_designs or ()):
+        if not isinstance(entry, dict):
+            raise OSError(
+                f"Invalid existing design entry in {reg}: entry {idx} must be a mapping, got "
+                f"{type(entry).__name__}."
+            )
+        try:
+            table = Design._expanded(entry)
+        except DesignValidationError as exc:
+            raise OSError(f"Invalid existing design entry in {reg}: {exc}") from exc
+
+        if "file" in table:
+            if set(table) != {"file"}:
+                extra = ", ".join(repr(k) for k in table if k != "file")
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: entry {idx} with `file` cannot "
+                    f"contain extra key(s) {extra}."
+                )
+            raw_file_val = table.get("file")
+            if not isinstance(raw_file_val, str) or not raw_file_val:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: entry {idx} `file` must be a "
+                    "non-empty string."
+                )
+            raw_file = raw_file_val
+        else:
+            inline_name = table.get("name")
+            if not isinstance(inline_name, str) or not inline_name:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: entry {idx} needs a non-empty `name`."
+                )
+            for _path, message, _kind in removed_inputs_in(Design, table):
+                raise OSError(f"Invalid existing design entry in {reg} ({inline_name}): {message}")
+            if inline_name in existing_names_to_file:
+                raise FileExistsError(
+                    f"Project {reg} already contains duplicate design name {inline_name!r}."
+                )
+            existing_names_to_file[inline_name] = None
+            continue
+
+        entry_path = reg.parent / raw_file
+        post_p = _post_write_target_path(entry_path, planned_all_lexical)
+        existing_files.add(post_p)
+        if post_p not in planned_all_lexical:
+            if not entry_path.is_file():
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: referenced file {raw_file!r} "
+                    f"does not exist."
+                )
+            try:
+                loaded_design = _read_design_file(entry_path)
+            except (OSError, DesignError) as exc:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: failed to read {raw_file!r}: {exc}"
+                ) from exc
+            if not isinstance(loaded_design, dict):
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: {raw_file!r} must hold a mapping."
+                )
+            raw_name = loaded_design.get("name")
+            if raw_name is None:
+                entry_name = entry_path.stem.removesuffix(".xeda")
+            elif isinstance(raw_name, str) and raw_name:
+                entry_name = raw_name
+            else:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: {raw_file!r} has invalid `name`."
+                )
+        elif post_p in planned_lexical_targets:
+            entry_name = planned_lexical_targets[post_p]
+        else:
+            entry_name = planned_all_names.get(post_p) or _read_design_name_or_stem(entry_path)
+
+        if not entry_name:
+            raise OSError(
+                f"Invalid existing design entry in {reg}: entry {idx} resolved to an empty name."
+            )
+        if entry_name in existing_names_to_file:
+            raise FileExistsError(
+                f"Project {reg} already contains duplicate design name {entry_name!r}."
+            )
+        existing_names_to_file[entry_name] = post_p
+
+    return existing_files, existing_names_to_file
+
+
+def _read_design_name_or_stem(p: Path, explicit_name: str | None = None) -> str:
+    if explicit_name:
+        return explicit_name
+    from ...errors import DesignError
+    from ..design import _read_design_file
+
+    if p.is_file():
+        try:
+            loaded = _read_design_file(p)
+        except (OSError, DesignError):
+            loaded = None
+        if isinstance(loaded, dict) and isinstance(loaded.get("name"), str) and loaded["name"]:
+            return loaded["name"]
+    return p.stem.removesuffix(".xeda")
+
+
 def _insert_into_designs_section(existing_text: str, additions: list[str]) -> str:
     """Insert YAML list items into the `designs:` section without corrupting later keys."""
-    if re.search(r"^designs:\s*\[\s*\]\s*$", existing_text, re.MULTILINE):
-        return re.sub(
-            r"^designs:\s*\[\s*\]\s*$",
-            "designs:\n" + "\n".join(additions),
-            existing_text,
-            count=1,
-            flags=re.MULTILINE,
-        )
+    from ..yaml_loader import _CoreLoader
+
+    try:
+        root = yaml.compose(existing_text, Loader=_CoreLoader)
+    except yaml.YAMLError:
+        root = None
+    if isinstance(root, yaml.MappingNode):
+        for key_node, val_node in root.value:
+            if (
+                isinstance(key_node, yaml.ScalarNode)
+                and key_node.value == "designs"
+                and isinstance(val_node, yaml.SequenceNode)
+                and val_node.flow_style
+            ):
+                start_search = (
+                    val_node.value[-1].end_mark.index
+                    if val_node.value
+                    else val_node.start_mark.index
+                )
+                close_idx = existing_text.rfind("]", start_search, val_node.end_mark.index + 1)
+                if close_idx != -1:
+                    flow_items = [item.lstrip()[2:].strip() for item in additions]
+                    joined = ", ".join(flow_items)
+                    if not val_node.value:
+                        after = existing_text[close_idx + 1 :]
+                        between = existing_text[val_node.start_mark.index + 1 : close_idx]
+                        if (
+                            not root.flow_style
+                            and "#" not in between
+                            and re.match(r"^[ \t]*(?:\r?\n|$)", after)
+                            and "\n" not in existing_text[key_node.start_mark.index : close_idx]
+                        ):
+                            return (
+                                existing_text[: key_node.start_mark.index]
+                                + "designs:\n"
+                                + "\n".join(additions)
+                                + after
+                            )
+                        return existing_text[:close_idx] + joined + existing_text[close_idx:]
+                    tail = existing_text[start_search:close_idx]
+                    tail_code = re.sub(r"#[^\r\n]*", "", tail)
+                    if "," in tail_code:
+                        sep = "" if tail.endswith((" ", "\t", "\n")) else " "
+                    else:
+                        sep = ", "
+                    return existing_text[:close_idx] + sep + joined + existing_text[close_idx:]
     lines = existing_text.splitlines(keepends=True)
     designs_idx: int | None = None
     for idx, line in enumerate(lines):
-        if re.match(r"^designs\s*:\s*(?:#.*)?$", line):
+        if re.match(r"^designs[ \t]*:[ \t]*(?:null|~)?[ \t]*(?:#.*)?$", line):
             designs_idx = idx
             break
     if designs_idx is None:
         sep = "" if existing_text.endswith("\n") else "\n"
         return existing_text + sep + "designs:\n" + "\n".join(additions) + "\n"
+    lines[designs_idx] = re.sub(
+        r"^(designs[ \t]*:)[ \t]*(?:null|~)([ \t]*(?:#.*)?\r?\n?)$",
+        r"\1\2",
+        lines[designs_idx],
+    )
     insert_at = designs_idx + 1
     while insert_at < len(lines):
         ln = lines[insert_at]
@@ -240,51 +548,126 @@ def emit_import(
     if dry_run:
         return EmitResult(files=files, written=())
 
-    collisions = [rel for rel in sorted(files) if (report.root / rel).exists()]
-    if collisions and not force:
-        raise FileExistsError(
-            f"Refusing to overwrite existing file(s): {', '.join(collisions)}. "
-            "Pass --force to overwrite."
-        )
+    resolved_root = report.root.resolve()
+    for rel in sorted(files):
+        if not (report.root / rel).resolve().is_relative_to(resolved_root):
+            raise OSError(f"Planned output path {rel!r} escapes import root {resolved_root}.")
 
     reg: Path | None = None
     if register_in is not None and not report.project_mode and report.candidates:
         reg = register_in.resolve()
-        if not reg.is_file():
-            raise FileNotFoundError(f"Project file {reg} does not exist.")
 
     written: list[Path] = []
-    for rel, content in sorted(files.items()):
-        dest = report.root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with replacing_file(dest, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        written.append(dest)
-
     registered_path: Path | None = None
-    if reg is not None:
-        existing_text = reg.read_text(encoding="utf-8")
-        additions: list[str] = []
-        for cand in report.candidates:
-            if cand.incomplete:
-                continue
-            cand_abs = (report.root / cand.design_file).resolve()
-            rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
-            entry = f"  - {{file: {rel_to_proj}}}"
-            if rel_to_proj not in existing_text:
-                additions.append(entry)
-        if additions:
-            updated = _insert_into_designs_section(existing_text, additions)
-            with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
-                fh.write(updated)
-        registered_path = reg
+
+    with _lock_for(reg) if reg is not None else contextlib.nullcontext():
+        collisions = [rel for rel in sorted(files) if (report.root / rel).exists()]
+        if collisions and not force:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file(s): {', '.join(collisions)}. "
+                "Pass --force to overwrite."
+            )
+
+        existing_text = ""
+        existing_files: set[Path] = set()
+        existing_names_to_file: dict[str, Path | None] = {}
+
+        updated_reg_text: str | None = None
+        ready_targets: list[tuple[str, Path]] = []
+
+        if reg is not None:
+            from ..yaml_loader import _CoreLoader, load_yaml
+
+            if not reg.exists():
+                raise FileNotFoundError(f"Project file {reg} does not exist.")
+            if not reg.is_file():
+                raise OSError(f"Project path {reg} is not a file.")
+            planned_targets = {(report.root / rel).resolve() for rel in files}
+            planned_all_lexical = {_lexical_target_path(report.root / rel) for rel in files}
+            planned_lexical_targets: dict[Path, str] = {
+                _lexical_target_path(report.root / cand.design_file): cand.name
+                for cand in report.candidates
+                if not cand.incomplete
+            }
+            planned_all_names: dict[Path, str] = {
+                _lexical_target_path(report.root / cand.design_file): cand.name
+                for cand in report.candidates
+            }
+            if reg in planned_targets or reg in planned_all_lexical:
+                raise FileExistsError(
+                    f"Generated design file {reg} would overwrite `--register-in` project file."
+                )
+
+            try:
+                existing_text = reg.read_text(encoding="utf-8")
+                parsed_reg = load_yaml(reg)
+            except (OSError, yaml.YAMLError) as exc:
+                raise OSError(f"Failed to parse project file {reg}: {exc}") from exc
+
+            if parsed_reg is not None:
+                existing_files, existing_names_to_file = _validate_and_index_project(
+                    reg,
+                    parsed_reg,
+                    planned_all_lexical=planned_all_lexical,
+                    planned_lexical_targets=planned_lexical_targets,
+                    planned_all_names=planned_all_names,
+                )
+
+            additions: list[str] = []
+            seen_ready_names = dict(existing_names_to_file)
+            for cand in report.candidates:
+                if cand.incomplete:
+                    continue
+                if not cand.name:
+                    raise OSError("Design name must be non-empty.")
+                cand_abs = _lexical_target_path(report.root / cand.design_file)
+                if cand.name in seen_ready_names and seen_ready_names[cand.name] != cand_abs:
+                    raise FileExistsError(
+                        f"Project {reg} already declares a design named {cand.name!r}."
+                    )
+                seen_ready_names[cand.name] = cand_abs
+                ready_targets.append((cand.name, cand_abs))
+                if cand_abs not in existing_files:
+                    rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
+                    additions.append(f"  - {{file: {_yaml_str(rel_to_proj)}}}")
+
+            if additions:
+                candidate_text = _insert_into_designs_section(existing_text, additions)
+                try:
+                    parsed_updated = yaml.load(candidate_text, Loader=_CoreLoader)
+                except yaml.YAMLError as exc:
+                    raise OSError(
+                        f"Failed to update project file {reg}: resulting YAML is invalid ({exc})."
+                    ) from exc
+                _validate_and_index_project(
+                    reg,
+                    parsed_updated,
+                    planned_all_lexical=planned_all_lexical,
+                    planned_lexical_targets=planned_lexical_targets,
+                    planned_all_names=planned_all_names,
+                )
+                updated_reg_text = candidate_text
+
+        for rel, content in sorted(files.items()):
+            dest = report.root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with replacing_file(dest, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            written.append(dest)
+
+        if reg is not None:
+            if updated_reg_text is not None:
+                with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
+                    fh.write(updated_reg_text)
+            if ready_targets:
+                registered_path = reg
 
     # Validate generated files using Xeda's own loaders, including building every complete design.
     val_errors: list[str] = []
     from ..design import Design
     from ..project import Project
 
-    if "xedaproject.yaml" in files:
+    if report.project_mode:
         try:
             proj = Project.load(report.root / "xedaproject.yaml")
             for name in proj.designs:
@@ -306,7 +689,13 @@ def emit_import(
             try:
                 reg_proj = Project.load(registered_path)
                 for cand in report.candidates:
-                    if not cand.incomplete and cand.name in reg_proj.designs:
+                    if cand.incomplete:
+                        continue
+                    if cand.name not in reg_proj.designs:
+                        val_errors.append(
+                            f"{registered_path}: registered design {cand.name!r} missing from project"
+                        )
+                    else:
                         reg_proj.design(cand.name)
             except Exception as exc:
                 val_errors.append(f"{registered_path}: {exc}")

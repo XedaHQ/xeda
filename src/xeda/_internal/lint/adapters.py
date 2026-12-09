@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,10 +38,62 @@ __all__ = [
 LINT_TOOLS = ("bsc", "verilator", "slang", "nvc", "ghdl")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SV_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_BH_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|\{-(?!#)[\s\S]*?-\}')
+_VHDL_COMMENT_OR_STR_RE = re.compile(r'"(?:""|[^"])*"|--[^\n]*')
 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
+
+
+def _sv_declares_module(sources: Sequence[Path], top: str) -> bool:
+    """Return True when any file in `sources` declares module `top` outside comments and strings."""
+    pat = re.compile(rf"\b(?:module|macromodule)\s+(?:automatic\s+|static\s+)?{re.escape(top)}\b")
+    for src in sources:
+        try:
+            text = src.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if pat.search(_SV_COMMENT_OR_STR_RE.sub(" ", text)):
+            return True
+    return False
+
+
+def _bsc_declares_module(sources: Sequence[Any], top: str) -> bool:
+    """Return True when any Bluespec source in `sources` declares top module `top`."""
+    bsv_pat = re.compile(rf"\bmodule\s+(?:\[[^\]]*\]\s+)?{re.escape(top)}\b")
+    bh_pat = re.compile(
+        rf"(?:\{{-#\s*verilog\s+{re.escape(top)}\b|^\s*{re.escape(top)}\b\s*(?:::|=|\w))",
+        re.MULTILINE,
+    )
+    for src in sources:
+        src_file = getattr(src, "file", None)
+        if src_file is None:
+            continue
+        try:
+            text = src_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if src_file.suffix == ".bs":
+            if bh_pat.search(_BH_COMMENT_OR_STR_RE.sub(" ", text)):
+                return True
+        elif bsv_pat.search(_SV_COMMENT_OR_STR_RE.sub(" ", text)):
+            return True
+    return False
+
+
+def _vhdl_declares_entity(sources: Sequence[Path], top: str) -> bool:
+    """Return True when any VHDL file in `sources` declares entity `top`."""
+    pat = re.compile(rf"\bentity\s+{re.escape(top)}\s+is\b", re.IGNORECASE)
+    for src in sources:
+        try:
+            text = src.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if pat.search(_VHDL_COMMENT_OR_STR_RE.sub(" ", text)):
+            return True
+    return False
 
 
 def _caller_path(
@@ -133,7 +185,8 @@ def _tool_env(local: LocalSettings | None, *, need_tool: str | None = None) -> d
 
 
 def _which(program: str, env: Mapping[str, str]) -> str | None:
-    return shutil.which(program, path=env.get("PATH"))
+    found = shutil.which(program, path=env.get("PATH"))
+    return os.path.abspath(found) if found is not None else None
 
 
 def _design_language_set(design: Design, *, include_tb: bool) -> set[str]:
@@ -148,6 +201,36 @@ def _design_language_set(design: Design, *, include_tb: bool) -> set[str]:
     return langs
 
 
+def _pick_vhdl_tool(design: Design, env_map: Mapping[str, str]) -> str:
+    vhdl_cfg = design.language.get("vhdl")
+    std_raw = vhdl_cfg.get("standard") if isinstance(vhdl_cfg, Mapping) else None
+    if str(std_raw or "") in ("87", "1987"):
+        return "ghdl"
+    if _which("nvc", env_map):
+        return "nvc"
+    if _which("ghdl", env_map):
+        return "ghdl"
+    return "nvc"
+
+
+def _auto_lint_tools(
+    design: Design, *, include_tb: bool, env_map: Mapping[str, str]
+) -> tuple[list[str], list[str]]:
+    langs = _design_language_set(design, include_tb=include_tb)
+    tools: list[str] = []
+    if "Bluespec" in langs:
+        tools.append("bsc")
+    if "SystemVerilog" in langs or "Verilog" in langs:
+        sv_tool = (
+            "verilator" if _which("verilator", env_map) or not _which("slang", env_map) else "slang"
+        )
+        tools.append(sv_tool)
+    if "Vhdl" in langs:
+        tools.append(_pick_vhdl_tool(design, env_map))
+    unsupported = sorted(langs - {"Bluespec", "SystemVerilog", "Verilog", "Vhdl"})
+    return tools, unsupported
+
+
 def select_lint_tool(
     design: Design,
     *,
@@ -155,30 +238,17 @@ def select_lint_tool(
     include_tb: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Select the best lint tool for `design`, returning `(tool_name, skip_reason)`."""
+    """Select the lint tool (or `+`-joined tool set) for `design`, returning `(tool_name, skip_reason)`."""
     if requested != "auto":
         return requested, None
     langs = _design_language_set(design, include_tb=include_tb)
     if not langs:
-        langs = _design_language_set(design, include_tb=True)
-    if not langs:
         return None, "design has no HDL sources to lint"
     env_map = env if env is not None else os.environ
-    if "Bluespec" in langs:
-        return "bsc", None
-    if "SystemVerilog" in langs or "Verilog" in langs:
-        if _which("verilator", env_map):
-            return "verilator", None
-        if _which("slang", env_map):
-            return "slang", None
-        return "verilator", None
-    if "Vhdl" in langs:
-        if _which("nvc", env_map):
-            return "nvc", None
-        if _which("ghdl", env_map):
-            return "ghdl", None
-        return "nvc", None
-    return None, f"no lint adapter for languages: {', '.join(sorted(langs))}"
+    tools, unsupported = _auto_lint_tools(design, include_tb=include_tb, env_map=env_map)
+    if tools:
+        return "+".join(tools), None
+    return None, f"no lint adapter for languages: {', '.join(unsupported or sorted(langs))}"
 
 
 # --------------------------------------------------------------------------- Diagnostic parsers
@@ -398,7 +468,7 @@ def parse_slang_diagnostics(
 
 
 _GHDL_RE = re.compile(
-    r"^([^:\s][^:]*):(\d+):(\d+):\s*(warning|error|note)?:\s*(.*)$", re.IGNORECASE
+    r"^([^:\s][^:]*):(\d+):(\d+):\s*(?:(warning|error|note):\s*)?(.*)$", re.IGNORECASE
 )
 
 
@@ -579,11 +649,17 @@ def _lint_bsc(
         macros.update(design.tb.defines)
         macros.update(design.tb.parameters)
 
-    top_mod: str | None
+    raw_top: str | None
     if include_tb and design.tb.top:
-        top_mod = design.tb.top[0]
+        raw_top = design.tb.top[0]
     else:
-        top_mod = design.rtl.top
+        raw_top = design.rtl.top
+    multi_lang = len(_design_language_set(design, include_tb=include_tb)) > 1
+    top_mod = (
+        raw_top
+        if (raw_top and (not multi_lang or _bsc_declares_module(sources, raw_top)))
+        else None
+    )
 
     with tempfile.TemporaryDirectory(prefix="xeda-lint-bsc-") as tmp:
         tmp_path = Path(tmp)
@@ -602,7 +678,7 @@ def _lint_bsc(
                     design_name=design.name,
                     target=design.target,
                     tool="bsc",
-                    outcome="skipped",
+                    outcome="failed",
                     diagnostics=(),
                     elapsed_s=time.perf_counter() - t0,
                     error="Design has unlocated generated sources; run the generator flow first.",
@@ -710,16 +786,27 @@ def _lint_bsc(
             step_cmd = list(cmd)
             if is_last and top_mod:
                 step_cmd += ["-g", top_mod]
-            step_cmd.append(f"bsc_sources/{src.file.name}")
-            proc = subprocess.run(
-                step_cmd,
-                cwd=str(tmp_path),
-                env=run_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                check=False,
-            )
+            step_cmd.append(f"bsc_sources/{src.file.resolve().name}")
+            try:
+                proc = subprocess.run(
+                    step_cmd,
+                    cwd=str(tmp_path),
+                    env=run_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                return LintResult(
+                    design_name=design.name,
+                    target=design.target,
+                    tool="bsc",
+                    outcome="failed",
+                    diagnostics=tuple(all_diags),
+                    elapsed_s=time.perf_counter() - t0,
+                    error=f"Failed to start bsc: {exc}",
+                )
             step_diags, step_unparsed = parse_bsc_diagnostics(
                 proc.stdout, base_dir=tmp_path, cwd=cwd, path_map=path_map
             )
@@ -751,6 +838,11 @@ def _lint_bsc(
         error=err_msg,
         unparsed_output=unparsed,
     )
+
+
+def _has_unlocated_sources(design: Design, types: set[Any], *, include_tb: bool) -> bool:
+    parts = (design.rtl, design.tb) if include_tb else (design.rtl,)
+    return any(src.file is None and src.type in types for part in parts for src in part.sources)
 
 
 def _sv_sources(design: Design, *, include_tb: bool) -> list[Path]:
@@ -792,6 +884,50 @@ def _sv_include_dirs(
     return dirs
 
 
+def _sv_effective_top(design: Design, sources: Sequence[Path], *, include_tb: bool) -> str | None:
+    """Return the top module name for Verilator/Slang, omitting foreign-language tops."""
+    from ..design import SourceType
+
+    linting_tb_top = bool(include_tb and design.tb.top)
+    raw_top = design.tb.top[0] if linting_tb_top else design.rtl.top
+    if not raw_top:
+        return None
+    foreign_langs = _design_language_set(design, include_tb=include_tb) - {
+        "Verilog",
+        "SystemVerilog",
+    }
+    if not foreign_langs:
+        return raw_top
+
+    parts = (design.rtl, design.tb) if include_tb else (design.rtl,)
+    hdr_types = {SourceType.VerilogHeader, SourceType.SVHeader}
+    sv_check_paths = [
+        *sources,
+        *(
+            src.file.resolve()
+            for part in parts
+            for src in part.sources
+            if src.file is not None and src.type in hdr_types
+        ),
+    ]
+    if _sv_declares_module(sv_check_paths, raw_top):
+        return raw_top
+    if "Bluespec" in foreign_langs:
+        bsc_sources = [
+            src
+            for part in parts
+            for src in part.sources
+            if src.type in {SourceType.Bluespec, SourceType.BluespecHeader}
+        ]
+        if _bsc_declares_module(bsc_sources, raw_top):
+            return None
+    if "Vhdl" in foreign_langs and _vhdl_declares_entity(
+        _vhdl_sources(design, include_tb=include_tb), raw_top
+    ):
+        return None
+    return raw_top
+
+
 def _lint_verilator(
     design: Design,
     *,
@@ -813,6 +949,27 @@ def _lint_verilator(
             elapsed_s=time.perf_counter() - t0,
             error="Executable 'verilator' not found on PATH.",
         )
+    from ..design import SourceType
+
+    if _has_unlocated_sources(
+        design,
+        {
+            SourceType.Verilog,
+            SourceType.SystemVerilog,
+            SourceType.VerilogHeader,
+            SourceType.SVHeader,
+        },
+        include_tb=include_tb,
+    ):
+        return LintResult(
+            design_name=design.name,
+            target=design.target,
+            tool="verilator",
+            outcome="failed",
+            diagnostics=(),
+            elapsed_s=time.perf_counter() - t0,
+            error="Design has unlocated generated sources; run the generator flow first.",
+        )
     sources = _sv_sources(design, include_tb=include_tb)
     if not sources:
         return LintResult(
@@ -825,7 +982,10 @@ def _lint_verilator(
             error="No Verilog/SystemVerilog sources to lint.",
         )
     cfg = _flow_table(design, "verilator", local=local)
-    warn_flags = list(cfg.get("warn_flags") or ["-Wall"])
+    raw_warn = (
+        cfg["warn_flags"] if "warn_flags" in cfg and cfg["warn_flags"] is not None else ["-Wall"]
+    )
+    warn_flags = [str(f) for f in raw_warn]
     cmd = [exe, "--lint-only", *warn_flags]
     timing_cfg = cfg.get("timing")
     if timing_cfg is True or (timing_cfg is None and include_tb):
@@ -834,7 +994,7 @@ def _lint_verilator(
         cmd.append("--no-timing")
     if not (werror or cfg.get("warnings_fatal", False)):
         cmd.append("-Wno-fatal")
-    top = design.tb.top[0] if include_tb and design.tb.top else design.rtl.top
+    top = _sv_effective_top(design, sources, include_tb=include_tb)
     if top:
         cmd += ["--top-module", top]
     for inc in _sv_include_dirs(design, cfg, include_tb=include_tb):
@@ -844,9 +1004,14 @@ def _lint_verilator(
         defines.update(design.tb.defines)
     for key, val in defines.items():
         cmd.append(f"-D{key}" if val is None else f"-D{key}={val}")
-    params: dict[str, Any] = (
-        dict(design.tb.parameters) if include_tb else dict(design.rtl.parameters)
-    )
+    if top is not None and top == design.rtl.top:
+        params: dict[str, Any] = (
+            {**design.rtl.parameters, **design.tb.parameters}
+            if include_tb
+            else dict(design.rtl.parameters)
+        )
+    else:
+        params = dict(design.tb.parameters) if (include_tb and top is not None) else {}
     for key, val in params.items():
         cmd.append(f"-G{key}={val}")
     cmd.extend(str(s) for s in sources)
@@ -916,6 +1081,27 @@ def _lint_slang(
             elapsed_s=time.perf_counter() - t0,
             error="Executable 'slang' not found on PATH.",
         )
+    from ..design import SourceType
+
+    if _has_unlocated_sources(
+        design,
+        {
+            SourceType.Verilog,
+            SourceType.SystemVerilog,
+            SourceType.VerilogHeader,
+            SourceType.SVHeader,
+        },
+        include_tb=include_tb,
+    ):
+        return LintResult(
+            design_name=design.name,
+            target=design.target,
+            tool="slang",
+            outcome="failed",
+            diagnostics=(),
+            elapsed_s=time.perf_counter() - t0,
+            error="Design has unlocated generated sources; run the generator flow first.",
+        )
     sources = _sv_sources(design, include_tb=include_tb)
     if not sources:
         return LintResult(
@@ -929,7 +1115,7 @@ def _lint_slang(
         )
     cfg = _flow_table(design, "verilator", local=local)
     cmd = [exe, "--color-diagnostics=false"]
-    top = design.tb.top[0] if include_tb and design.tb.top else design.rtl.top
+    top = _sv_effective_top(design, sources, include_tb=include_tb)
     if top:
         cmd += ["--top", top]
     for inc in _sv_include_dirs(design, cfg, include_tb=include_tb):
@@ -939,24 +1125,40 @@ def _lint_slang(
         defines.update(design.tb.defines)
     for key, val in defines.items():
         cmd += ["-D", str(key) if val is None else f"{key}={val}"]
-    params: dict[str, Any] = dict(design.rtl.parameters)
-    if include_tb:
-        params.update(design.tb.parameters)
+    if top is not None and top == design.rtl.top:
+        params: dict[str, Any] = (
+            {**design.rtl.parameters, **design.tb.parameters}
+            if include_tb
+            else dict(design.rtl.parameters)
+        )
+    else:
+        params = dict(design.tb.parameters) if (include_tb and top is not None) else {}
     for key, val in params.items():
         cmd += ["-G", f"{key}={val}"]
     cmd.extend(str(s) for s in sources)
 
     with tempfile.TemporaryDirectory(prefix="xeda-lint-slang-") as tmp:
         tmp_path = Path(tmp)
-        proc = subprocess.run(
-            cmd,
-            cwd=str(tmp_path),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp_path),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            return LintResult(
+                design_name=design.name,
+                target=design.target,
+                tool="slang",
+                outcome="failed",
+                diagnostics=(),
+                elapsed_s=time.perf_counter() - t0,
+                error=f"Failed to start slang: {exc}",
+            )
         diags, unparsed = parse_slang_diagnostics(proc.stdout, base_dir=tmp_path, cwd=cwd)
 
     elapsed = time.perf_counter() - t0
@@ -1001,6 +1203,20 @@ def _lint_vhdl(
     env: dict[str, str],
 ) -> LintResult:
     t0 = time.perf_counter()
+    vhdl_cfg = design.language.get("vhdl")
+    std_raw = vhdl_cfg.get("standard") if isinstance(vhdl_cfg, Mapping) else None
+    synopsys = bool(vhdl_cfg.get("synopsys")) if isinstance(vhdl_cfg, Mapping) else False
+    std = str(std_raw or "2008")
+    if std in ("87", "1987") and tool == "nvc":
+        return LintResult(
+            design_name=design.name,
+            target=design.target,
+            tool=tool,
+            outcome="failed",
+            diagnostics=(),
+            elapsed_s=time.perf_counter() - t0,
+            error="NVC does not support VHDL-1987; pass `--tool ghdl`.",
+        )
     exe = _which(tool, env)
     if exe is None:
         return LintResult(
@@ -1011,6 +1227,18 @@ def _lint_vhdl(
             diagnostics=(),
             elapsed_s=time.perf_counter() - t0,
             error=f"Executable {tool!r} not found on PATH.",
+        )
+    from ..design import SourceType
+
+    if _has_unlocated_sources(design, {SourceType.Vhdl}, include_tb=include_tb):
+        return LintResult(
+            design_name=design.name,
+            target=design.target,
+            tool=tool,
+            outcome="failed",
+            diagnostics=(),
+            elapsed_s=time.perf_counter() - t0,
+            error="Design has unlocated generated sources; run the generator flow first.",
         )
     sources = _vhdl_sources(design, include_tb=include_tb)
     if not sources:
@@ -1023,9 +1251,6 @@ def _lint_vhdl(
             elapsed_s=time.perf_counter() - t0,
             error="No VHDL sources to lint.",
         )
-    vhdl_cfg = design.language.get("vhdl")
-    std_raw = vhdl_cfg.get("standard") if isinstance(vhdl_cfg, Mapping) else None
-    std = str(std_raw or "2008")
     if std in ("08", "2008"):
         ghdl_std, nvc_std = "08", "2008"
     elif std in ("93", "1993"):
@@ -1042,18 +1267,30 @@ def _lint_vhdl(
     with tempfile.TemporaryDirectory(prefix=f"xeda-lint-{tool}-") as tmp:
         tmp_path = Path(tmp)
         if tool == "ghdl":
-            cmd = [exe, "-a", f"--std={ghdl_std}", *(str(s) for s in sources)]
+            syn_flags = ["-fsynopsys", "-fexplicit"] if synopsys else []
+            cmd = [exe, "-a", f"--std={ghdl_std}", *syn_flags, *(str(s) for s in sources)]
         else:
             cmd = [exe, f"--std={nvc_std}", "-a", *(str(s) for s in sources)]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(tmp_path),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp_path),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            return LintResult(
+                design_name=design.name,
+                target=design.target,
+                tool=tool,
+                outcome="failed",
+                diagnostics=(),
+                elapsed_s=time.perf_counter() - t0,
+                error=f"Failed to start {tool}: {exc}",
+            )
         if tool == "ghdl":
             diags, unparsed = parse_ghdl_diagnostics(proc.stdout, base_dir=tmp_path, cwd=cwd)
         else:
@@ -1076,6 +1313,43 @@ def _lint_vhdl(
             else None
         ),
         unparsed_output=unparsed,
+    )
+
+
+def _run_one_tool(
+    chosen: str,
+    design: Design,
+    *,
+    include_tb: bool,
+    werror: bool,
+    cwd: Path,
+    env: dict[str, str],
+    local: LocalSettings | None,
+) -> LintResult:
+    if chosen == "bsc":
+        return _lint_bsc(
+            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
+        )
+    if chosen == "verilator":
+        return _lint_verilator(
+            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
+        )
+    if chosen == "slang":
+        return _lint_slang(
+            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
+        )
+    if chosen in ("nvc", "ghdl"):
+        return _lint_vhdl(
+            design, tool=chosen, include_tb=include_tb, werror=werror, cwd=cwd, env=env
+        )
+    return LintResult(
+        design_name=design.name,
+        target=design.target,
+        tool=chosen,
+        outcome="failed",
+        diagnostics=(),
+        elapsed_s=0.0,
+        error=f"Unsupported lint tool: {chosen!r}",
     )
 
 
@@ -1102,6 +1376,56 @@ def lint_design(
             elapsed_s=0.0,
             error=str(exc),
         )
+
+    if tool == "auto":
+        auto_tools, unsupported_langs = _auto_lint_tools(design, include_tb=include_tb, env_map=env)
+        extra_diags: tuple[Diagnostic, ...] = (
+            (
+                Diagnostic(
+                    path=None,
+                    line=None,
+                    column=None,
+                    severity="info",
+                    code=None,
+                    message=f"No lint adapter for language(s): {', '.join(unsupported_langs)}.",
+                    tool="xeda",
+                ),
+            )
+            if auto_tools and unsupported_langs
+            else ()
+        )
+        if len(auto_tools) > 1 or extra_diags:
+            sub_results = [
+                _run_one_tool(
+                    t,
+                    design,
+                    include_tb=include_tb,
+                    werror=werror,
+                    cwd=cwd,
+                    env=env,
+                    local=local,
+                )
+                for t in auto_tools
+            ]
+            combined_diags = tuple(d for r in sub_results for d in r.diagnostics) + extra_diags
+            any_failed = any(r.outcome == "failed" for r in sub_results)
+            all_skipped = all(r.outcome == "skipped" for r in sub_results)
+            outcome: LintOutcome = (
+                "failed" if any_failed else ("skipped" if all_skipped else "passed")
+            )
+            errors = [r.error for r in sub_results if r.error]
+            unparsed = "\n".join(r.unparsed_output for r in sub_results if r.unparsed_output)
+            return LintResult(
+                design_name=design.name,
+                target=design.target,
+                tool="+".join(auto_tools),
+                outcome=outcome,
+                diagnostics=combined_diags,
+                elapsed_s=sum(r.elapsed_s for r in sub_results),
+                error="; ".join(errors) if errors else None,
+                unparsed_output=unparsed,
+            )
+
     chosen, reason = select_lint_tool(design, requested=tool, include_tb=include_tb, env=env)
     if chosen is None:
         return LintResult(
@@ -1113,28 +1437,6 @@ def lint_design(
             elapsed_s=0.0,
             error=reason,
         )
-    if chosen == "bsc":
-        return _lint_bsc(
-            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
-        )
-    if chosen == "verilator":
-        return _lint_verilator(
-            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
-        )
-    if chosen == "slang":
-        return _lint_slang(
-            design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
-        )
-    if chosen in ("nvc", "ghdl"):
-        return _lint_vhdl(
-            design, tool=chosen, include_tb=include_tb, werror=werror, cwd=cwd, env=env
-        )
-    return LintResult(
-        design_name=design.name,
-        target=design.target,
-        tool=chosen,
-        outcome="failed",
-        diagnostics=(),
-        elapsed_s=0.0,
-        error=f"Unsupported lint tool: {chosen!r}",
+    return _run_one_tool(
+        chosen, design, include_tb=include_tb, werror=werror, cwd=cwd, env=env, local=local
     )

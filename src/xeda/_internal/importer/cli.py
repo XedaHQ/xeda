@@ -56,8 +56,8 @@ def add_import_command(
         "--probe-make",
         is_flag=True,
         default=False,
-        help="Opt-in Tier 2: run `make -n` to resolve dynamic Makefile variables "
-        "(warning: `make` may execute `$(shell ...)`).",
+        help="Opt-in Tier 2: invoke `make` (variable query and `make -n -B`) to resolve dynamic "
+        "Makefile variables (warning: `make` may execute `$(shell ...)`).",
     )
     @click.option(
         "--make-target",
@@ -126,8 +126,18 @@ def add_import_command(
                 click.echo(f"Error: {msg}", err=True)
             sys.exit(2)
 
-        target = path if path is not None else Path.cwd()
+        warned = False
+
+        def _on_probe_start() -> None:
+            nonlocal warned
+            if not warned:
+                from .makefile_probe import PROBE_WARNING
+
+                warned = True
+                click.echo(f"WARNING: {PROBE_WARNING}", err=True)
+
         try:
+            target = path if path is not None else Path.cwd()
             report = analyze_path(
                 target,
                 project_mode=project or single_file,
@@ -135,6 +145,7 @@ def add_import_command(
                 name=name,
                 probe_make=probe_make,
                 make_targets=make_targets,
+                on_probe_start=_on_probe_start if probe_make else None,
             )
         except OSError as exc:
             if json_flag:
@@ -179,7 +190,11 @@ def add_import_command(
                 sys.exit(1)
             return
 
+        from .makefile_probe import PROBE_WARNING
+
         for w in report.warnings:
+            if warned and w == PROBE_WARNING:
+                continue
             click.echo(f"WARNING: {w}", err=True)
 
         verb = "Would write" if dry_run else "Wrote"
@@ -197,7 +212,15 @@ def add_import_command(
             if cand.tb_top:
                 tops.append(f"tb.top={cand.tb_top}")
             top_str = f" ({', '.join(tops)})" if tops else ""
-            click.echo(f"  [{status}] {cand.name} -> {cand.design_file} [{cand.language}]{top_str}")
+            if report.project_mode and report.single_file:
+                dest_label = (
+                    "skipped in xedaproject.yaml"
+                    if cand.incomplete
+                    else f"xedaproject.yaml ({cand.name})"
+                )
+            else:
+                dest_label = cand.design_file
+            click.echo(f"  [{status}] {cand.name} -> {dest_label} [{cand.language}]{top_str}")
             for ex_file, ex_reason in cand.excluded_files:
                 click.echo(f"    excluded {ex_file}: {ex_reason}")
             for item in cand.unresolved:

@@ -2164,6 +2164,16 @@ REVIEWED_PY_DELETIONS = {
         "(it enters a directory only by `O_NOFOLLOW` and removes a link as a link); `rmdir` "
         "removes no file",
     ),
+    ("scaffold.py", "created_file.unlink(missing_ok=True)"): (
+        1,
+        "rollback after a failed `xeda new` or `xeda init` attempt: removes only a newly written "
+        "file whose `(st_dev, st_ino)` matches the file this attempt created",
+    ),
+    ("scaffold.py", "created_dir.rmdir()"): (
+        1,
+        "rollback after a failed `xeda new` or `xeda init` attempt: removes only an empty "
+        "directory that this attempt planned to create (`rmdir` removes no file)",
+    ),
 }
 
 
@@ -2760,21 +2770,6 @@ REVIEWED_WRITES = [
         "flows/bsc/__init__.py",
         "(target / relative).symlink_to(path)",
         "creates a link of its own under `bsc_search/<index>/`, which the run emptied just before",
-    ),
-    (
-        "agent_skill.py",
-        'flows_md.write_text(generate_flows_reference(), encoding="utf-8")',
-        f"`xeda skill install` into the directory the user names: {_OUTSIDE_RUNS}",
-    ),
-    (
-        "agent_skill.py",
-        'shutil.copyfile(reference, target / "references" / reference.name)',
-        f"`xeda skill install`: {_OUTSIDE_RUNS}",
-    ),
-    (
-        "agent_skill.py",
-        'shutil.copyfile(source / "SKILL.md", target / "SKILL.md")',
-        f"`xeda skill install`: {_OUTSIDE_RUNS}",
     ),
     (
         "tool_store.py",
