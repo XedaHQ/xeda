@@ -7,12 +7,22 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, TypeVar
 
 from .model import Provenance, UnresolvedItem
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_MAX_FILELIST_DEPTH = 64
+_T = TypeVar("_T")
+
+
+def _append_unique(target: list[_T], seen: set[_T], item: _T) -> bool:
+    if item not in seen:
+        seen.add(item)
+        target.append(item)
+        return True
+    return False
 
 
 def _strip_block_comments(text: str) -> str:
@@ -114,6 +124,7 @@ def _expand_vars(
     line_no: int,
     unresolved: list[UnresolvedItem],
     env: Mapping[str, str],
+    seen_unresolved: set[UnresolvedItem] | None = None,
 ) -> tuple[str, bool]:
     had_unresolved = False
 
@@ -123,15 +134,17 @@ def _expand_vars(
         val = env.get(var)
         if val is None:
             had_unresolved = True
-            unresolved.append(
-                UnresolvedItem(
-                    kind="env_var",
-                    name=var,
-                    reason=f"Environment variable ${var} referenced in {source.name} is not set.",
-                    source=str(source),
-                    line=line_no,
-                )
+            item = UnresolvedItem(
+                kind="env_var",
+                name=var,
+                reason=f"Environment variable ${var} referenced in {source.name} is not set.",
+                source=str(source),
+                line=line_no,
             )
+            if seen_unresolved is None:
+                unresolved.append(item)
+            else:
+                _append_unique(unresolved, seen_unresolved, item)
             return match.group(0)
         return val
 
@@ -147,6 +160,7 @@ def parse_filelist(
     _cache: dict[tuple[Path, Path], FilelistInfo] | None = None,
     _cycle_flag: list[bool] | None = None,
     _budget: list[int] | None = None,
+    _depth: int = 0,
 ) -> FilelistInfo:
     """Parse a `.f` / `.flist` / `.vc` file without executing anything."""
     info = FilelistInfo()
@@ -164,6 +178,18 @@ def parse_filelist(
             _cycle_flag[0] = True
         return info
     if not resolved.is_file():
+        return info
+    if _depth > _MAX_FILELIST_DEPTH:
+        info.unresolved.append(
+            UnresolvedItem(
+                kind="filelist",
+                name=resolved.name,
+                reason=f"Filelist include depth exceeded maximum ({_MAX_FILELIST_DEPTH}).",
+                source=str(resolved),
+            )
+        )
+        if _cycle_flag is not None:
+            _cycle_flag[0] = True
         return info
     if budget[0] <= 0:
         info.unresolved.append(
@@ -190,6 +216,7 @@ def parse_filelist(
             cache=cache,
             cycle_flag=local_cycle,
             budget=budget,
+            depth=_depth,
             info=info,
         )
         if not local_cycle[0]:
@@ -210,10 +237,17 @@ def _parse_filelist_body(
     cache: dict[tuple[Path, Path], FilelistInfo],
     cycle_flag: list[bool],
     budget: list[int],
+    depth: int,
     info: FilelistInfo,
 ) -> FilelistInfo:
     raw = resolved.read_text(encoding="utf-8", errors="replace")
     raw = _strip_block_comments(raw)
+    seen_included: set[Path] = set(info.included_filelists)
+    seen_files: set[Path] = set(info.files)
+    seen_incdirs: set[Path] = set(info.incdirs)
+    seen_libdirs: set[Path] = set(info.libdirs)
+    seen_prov: set[Provenance] = set(info.provenance)
+    seen_unres: set[UnresolvedItem] = set(info.unresolved)
 
     for line_no, raw_line in enumerate(raw.splitlines(), start=1):
         line = _strip_line_comment(raw_line).strip()
@@ -239,13 +273,15 @@ def _parse_filelist_body(
                         line_no=line_no,
                         unresolved=info.unresolved,
                         env=env_map,
+                        seen_unresolved=seen_unres,
                     )
                     if not bad:
                         inc = (root / expanded).resolve()
-                        if inc not in info.incdirs:
-                            info.incdirs.append(inc)
-                            info.provenance.append(
-                                Provenance("rtl.includes", str(inc), str(resolved), line_no)
+                        if _append_unique(info.incdirs, seen_incdirs, inc):
+                            _append_unique(
+                                info.provenance,
+                                seen_prov,
+                                Provenance("rtl.includes", str(inc), str(resolved), line_no),
                             )
                 continue
 
@@ -259,6 +295,7 @@ def _parse_filelist_body(
                         line_no=line_no,
                         unresolved=info.unresolved,
                         env=env_map,
+                        seen_unresolved=seen_unres,
                     )
                     if bad:
                         continue
@@ -267,8 +304,10 @@ def _parse_filelist_body(
                         info.defines[k] = v
                     else:
                         info.defines[expanded] = True
-                    info.provenance.append(
-                        Provenance("rtl.defines", expanded, str(resolved), line_no)
+                    _append_unique(
+                        info.provenance,
+                        seen_prov,
+                        Provenance("rtl.defines", expanded, str(resolved), line_no),
                     )
                 continue
 
@@ -279,12 +318,12 @@ def _parse_filelist_body(
                     line_no=line_no,
                     unresolved=info.unresolved,
                     env=env_map,
+                    seen_unresolved=seen_unres,
                 )
                 idx += 1
                 if not bad:
                     inc = (root / expanded).resolve()
-                    if inc not in info.incdirs:
-                        info.incdirs.append(inc)
+                    _append_unique(info.incdirs, seen_incdirs, inc)
                 continue
 
             if tok.startswith("-I") and len(tok) > 2:
@@ -294,11 +333,11 @@ def _parse_filelist_body(
                     line_no=line_no,
                     unresolved=info.unresolved,
                     env=env_map,
+                    seen_unresolved=seen_unres,
                 )
                 if not bad:
                     inc = (root / expanded).resolve()
-                    if inc not in info.incdirs:
-                        info.incdirs.append(inc)
+                    _append_unique(info.incdirs, seen_incdirs, inc)
                 continue
 
             if tok == "-D" and idx < len(tokens):
@@ -308,6 +347,7 @@ def _parse_filelist_body(
                     line_no=line_no,
                     unresolved=info.unresolved,
                     env=env_map,
+                    seen_unresolved=seen_unres,
                 )
                 idx += 1
                 if not bad:
@@ -325,6 +365,7 @@ def _parse_filelist_body(
                     line_no=line_no,
                     unresolved=info.unresolved,
                     env=env_map,
+                    seen_unresolved=seen_unres,
                 )
                 if not bad:
                     if "=" in item:
@@ -343,23 +384,25 @@ def _parse_filelist_body(
                     line_no=line_no,
                     unresolved=info.unresolved,
                     env=env_map,
+                    seen_unresolved=seen_unres,
                 )
                 if not bad:
                     nested_base = resolved.parent if tok == "-F" else root
                     nested_path = (nested_base / expanded).resolve()
                     if not nested_path.is_file():
-                        info.unresolved.append(
+                        _append_unique(
+                            info.unresolved,
+                            seen_unres,
                             UnresolvedItem(
                                 kind="filelist",
                                 name=expanded,
                                 reason=f"Included filelist `{expanded}` not found.",
                                 source=str(resolved),
                                 line=line_no,
-                            )
+                            ),
                         )
                         continue
-                    if nested_path not in info.included_filelists:
-                        info.included_filelists.append(nested_path)
+                    _append_unique(info.included_filelists, seen_included, nested_path)
                     sub = parse_filelist(
                         nested_path,
                         base_dir=nested_path.parent if tok == "-F" else root,
@@ -368,38 +411,21 @@ def _parse_filelist_body(
                         _cache=cache,
                         _cycle_flag=cycle_flag,
                         _budget=budget,
+                        _depth=depth + 1,
                     )
-                    seen_included = set(info.included_filelists)
-                    seen_files = set(info.files)
-                    seen_incdirs = set(info.incdirs)
-                    seen_libdirs = set(info.libdirs)
-                    seen_prov = set(info.provenance)
-                    seen_unres = set(info.unresolved)
                     for nf in sub.included_filelists:
-                        if nf not in seen_included:
-                            seen_included.add(nf)
-                            info.included_filelists.append(nf)
+                        _append_unique(info.included_filelists, seen_included, nf)
                     for f in sub.files:
-                        if f not in seen_files:
-                            seen_files.add(f)
-                            info.files.append(f)
+                        _append_unique(info.files, seen_files, f)
                     for d in sub.incdirs:
-                        if d not in seen_incdirs:
-                            seen_incdirs.add(d)
-                            info.incdirs.append(d)
+                        _append_unique(info.incdirs, seen_incdirs, d)
                     for d in sub.libdirs:
-                        if d not in seen_libdirs:
-                            seen_libdirs.add(d)
-                            info.libdirs.append(d)
+                        _append_unique(info.libdirs, seen_libdirs, d)
                     info.defines.update(sub.defines)
                     for prov in sub.provenance:
-                        if prov not in seen_prov:
-                            seen_prov.add(prov)
-                            info.provenance.append(prov)
+                        _append_unique(info.provenance, seen_prov, prov)
                     for unres in sub.unresolved:
-                        if unres not in seen_unres:
-                            seen_unres.add(unres)
-                            info.unresolved.append(unres)
+                        _append_unique(info.unresolved, seen_unres, unres)
                 continue
 
             if tok in ("-y", "-v") and idx < len(tokens):
@@ -409,25 +435,28 @@ def _parse_filelist_body(
                     line_no=line_no,
                     unresolved=info.unresolved,
                     env=env_map,
+                    seen_unresolved=seen_unres,
                 )
                 idx += 1
                 if not bad:
                     p = (root / expanded).resolve()
-                    if tok == "-y" and p not in info.libdirs:
-                        info.libdirs.append(p)
+                    if tok == "-y":
+                        _append_unique(info.libdirs, seen_libdirs, p)
                     elif tok == "-v":
                         if not p.is_file():
-                            info.unresolved.append(
+                            _append_unique(
+                                info.unresolved,
+                                seen_unres,
                                 UnresolvedItem(
                                     kind="source",
                                     name=expanded,
                                     reason=f"Source file `{expanded}` listed via `-v` in {resolved.name} does not exist.",
                                     source=str(resolved),
                                     line=line_no,
-                                )
+                                ),
                             )
-                        elif p not in info.files:
-                            info.files.append(p)
+                        else:
+                            _append_unique(info.files, seen_files, p)
                 continue
 
             if tok.startswith("-") or tok.startswith("+"):
@@ -439,23 +468,27 @@ def _parse_filelist_body(
                 line_no=line_no,
                 unresolved=info.unresolved,
                 env=env_map,
+                seen_unresolved=seen_unres,
             )
             if not bad:
                 f = (root / expanded).resolve()
                 if not f.is_file():
-                    info.unresolved.append(
+                    _append_unique(
+                        info.unresolved,
+                        seen_unres,
                         UnresolvedItem(
                             kind="source",
                             name=expanded,
                             reason=f"Source file `{expanded}` listed in {resolved.name} does not exist.",
                             source=str(resolved),
                             line=line_no,
-                        )
+                        ),
                     )
-                elif f not in info.files:
-                    info.files.append(f)
-                    info.provenance.append(
-                        Provenance("rtl.sources", str(f), str(resolved), line_no)
+                elif _append_unique(info.files, seen_files, f):
+                    _append_unique(
+                        info.provenance,
+                        seen_prov,
+                        Provenance("rtl.sources", str(f), str(resolved), line_no),
                     )
 
     return info

@@ -10,7 +10,7 @@ import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from ..proc_utils import run_child
 from .filelists import FilelistInfo
@@ -536,12 +536,40 @@ _SV_PKG_RE = re.compile(r"\bpackage\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 _SV_MOD_RE = re.compile(
     r"\bmodule\s+(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_]*)\b([^;]*);", re.DOTALL
 )
-_SV_INST_RE = re.compile(
-    r"(?:^|;)[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b"
-    r"(?:\s*#\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\))*\)\s*|\s+)"
-    r"([A-Za-z_][A-Za-z0-9_]*)\b\s*\(",
-    re.MULTILINE,
-)
+_SV_INST_HEAD_RE = re.compile(r"(?:^|;)[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b", re.MULTILINE)
+_SV_INST_PARAM_START_RE = re.compile(r"\s*#\s*\(")
+_SV_INST_PARAM_TAIL_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\b\s*\(")
+_SV_INST_PLAIN_TAIL_RE = re.compile(r"\s+([A-Za-z_][A-Za-z0-9_]*)\b\s*\(")
+
+
+def _iter_sv_instances(clean: str) -> Iterator[tuple[str, str]]:
+    """Yield `(callee, inst_name)` pairs for SystemVerilog and Verilog instantiations."""
+    n = len(clean)
+    for m in _SV_INST_HEAD_RE.finditer(clean):
+        callee = m.group(1)
+        pos = m.end()
+        m_param = _SV_INST_PARAM_START_RE.match(clean, pos)
+        if m_param is not None:
+            depth = 1
+            idx = m_param.end()
+            while idx < n and depth > 0:
+                ch = clean[idx]
+                if ch == ";":
+                    break
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                idx += 1
+            if depth != 0:
+                continue
+            m_tail = _SV_INST_PARAM_TAIL_RE.match(clean, idx)
+        else:
+            m_tail = _SV_INST_PLAIN_TAIL_RE.match(clean, pos)
+        if m_tail is not None:
+            yield callee, m_tail.group(1)
+
+
 _SV_KEYWORDS = frozenset(
     {
         "module",
@@ -734,8 +762,7 @@ def analyze_verilog(
             m_clk = re.search(r"\b(clk|clock|CLK|i_clk|clk_i)\b", header)
             if m_clk:
                 mod_clock[mname] = m_clk.group(1)
-        for m in _SV_INST_RE.finditer(clean):
-            callee, inst_name = m.group(1), m.group(2)
+        for callee, inst_name in _iter_sv_instances(clean):
             if callee not in _SV_KEYWORDS and inst_name not in _SV_KEYWORDS:
                 instantiated.add(callee)
 
@@ -913,7 +940,7 @@ def analyze_vhdl(
 
     for f in files:
         raw = f.read_text(encoding="utf-8", errors="replace")
-        clean = re.sub(r'--[^\n]*|"(?:""|[^"\n])*"', " ", raw)
+        clean = re.sub(r'--[^\n]*|/\*[\s\S]*?\*/|"(?:""|[^"\n])*"', " ", raw)
         if "std.env" in clean.lower() or re.search(r"\bprocess\s*\(\s*all\s*\)", clean, re.I):
             vhdl_2008 = True
         for m in _VHDL_PKG_RE.finditer(clean):

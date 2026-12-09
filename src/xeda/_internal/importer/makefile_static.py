@@ -31,6 +31,7 @@ _TARGET_ASSIGN_RE = re.compile(
 )
 _RULE_HEADER_RE = re.compile(r"^[^#:=]+:(?!=).*$")
 _VAR_REF_RE = re.compile(r"\$\(([^()$]+)\)|\$\{([^${}]+)\}")
+_MAX_EXPANDED_SIZE = 256 * 1024
 _BUILTIN_MAKE_FUNCS = frozenset(
     {
         "shell",
@@ -193,6 +194,19 @@ def _logical_lines(text: str) -> list[tuple[int, str, bool]]:
     return result
 
 
+def _expand_affix(affix: str, rest: str, *, is_prefix: bool, running_len: int) -> str | None:
+    toks = rest.split()
+    if not toks:
+        return ""
+    aff = affix.strip()
+    est_len = len(aff) * len(toks) + sum(len(t) for t in toks) + len(toks) - 1
+    if est_len > _MAX_EXPANDED_SIZE or running_len + est_len > _MAX_EXPANDED_SIZE:
+        return None
+    if is_prefix:
+        return " ".join(f"{aff}{tok}" for tok in toks)
+    return " ".join(f"{tok}{aff}" for tok in toks)
+
+
 def _expand_expr_inner(
     text: str,
     variables: Mapping[str, MakeVar],
@@ -208,6 +222,8 @@ def _expand_expr_inner(
     used_vars: set[str] | None = None,
 ) -> tuple[str, list[str], set[str]]:
     """Expand `$(VAR)` / `${VAR}` without executing shell commands, tracking variable cycles."""
+    if len(text) > _MAX_EXPANDED_SIZE:
+        return text, ["__expansion_budget__"], set()
     if memo is None:
         memo = {}
     if budget is None:
@@ -227,36 +243,40 @@ def _expand_expr_inner(
     for _ in range(max_depth):
         changed = False
 
-        def _repl(match: re.Match[str]) -> str:
+        def _eval_match(match: re.Match[str], running_len: int) -> tuple[str, bool]:
             nonlocal changed
             expr = (match.group(1) or match.group(2) or "").strip()
             if not expr:
-                return match.group(0)
+                return match.group(0), False
             parts = expr.split(None, 1)
             head = parts[0]
             if head in _BUILTIN_MAKE_FUNCS:
-                if head == "addprefix" and len(parts) == 2 and "," in parts[1]:
-                    prefix, rest = parts[1].split(",", 1)
+                if head in ("addprefix", "addsuffix") and len(parts) == 2 and "," in parts[1]:
+                    affix, rest = parts[1].split(",", 1)
+                    aff_res = _expand_affix(
+                        affix,
+                        rest,
+                        is_prefix=(head == "addprefix"),
+                        running_len=running_len,
+                    )
+                    if aff_res is None:
+                        return "", True
                     changed = True
-                    return " ".join(f"{prefix.strip()}{tok}" for tok in rest.split())
-                if head == "addsuffix" and len(parts) == 2 and "," in parts[1]:
-                    suffix, rest = parts[1].split(",", 1)
-                    changed = True
-                    return " ".join(f"{tok}{suffix.strip()}" for tok in rest.split())
+                    return aff_res, False
                 if head == "strip" and len(parts) == 2:
                     changed = True
-                    return " ".join(parts[1].split())
+                    return " ".join(parts[1].split()), False
                 fn_ref = f"$({expr})"
                 if fn_ref not in unresolved:
                     unresolved.append(fn_ref)
-                return match.group(0)
+                return match.group(0), False
             if head == "CURDIR":
                 changed = True
-                return str(curdir)
+                return str(curdir), False
             if head in _MAKE_AUTO_VARS:
-                return match.group(0)
+                return match.group(0), False
             if head in blocked:
-                return match.group(0)
+                return match.group(0), False
             if head in visiting:
                 if used_vars is not None:
                     used_vars.add(head)
@@ -264,14 +284,12 @@ def _expand_expr_inner(
                 blocked.add(head)
                 if head not in unresolved:
                     unresolved.append(head)
-                return match.group(0)
+                return match.group(0), False
             if head in variables:
                 mv = variables[head]
                 if used_vars is not None:
                     used_vars.add(head)
                 if mv.immediate:
-                    if used_vars is not None:
-                        used_vars.update(mv.referenced_vars)
                     if not mv.known:
                         refs = mv.unresolved_refs or (head,)
                         for u in refs:
@@ -282,18 +300,18 @@ def _expand_expr_inner(
                         cyclic.add(head)
                     if mv.expanded != match.group(0):
                         changed = True
-                    return mv.expanded
+                    return mv.expanded, False
                 # Recursive (`=`) variables expand their raw definition at the point of use.
                 if max_depth <= 0:
                     blocked.add(head)
                     if head not in unresolved:
                         unresolved.append(head)
-                    return match.group(0)
+                    return match.group(0), False
                 if budget[0] <= 0:
                     blocked.add(head)
                     if "__expansion_budget__" not in unresolved:
                         unresolved.append("__expansion_budget__")
-                    return match.group(0)
+                    return match.group(0), False
                 sub_exp, sub_unres, sub_cyclic = _expand_expr_inner(
                     mv.raw,
                     variables,
@@ -317,15 +335,50 @@ def _expand_expr_inner(
                     blocked.add(head)
                 if sub_exp != match.group(0):
                     changed = True
-                return sub_exp
+                return sub_exp, False
             if head in env:
                 changed = True
-                return env[head]
+                return env[head], False
             if head not in unresolved:
                 unresolved.append(head)
-            return match.group(0)
+            return match.group(0), False
 
-        new_out = _VAR_REF_RE.sub(_repl, out)
+        pieces: list[str] = []
+        running_len = 0
+        last_end = 0
+        for match in _VAR_REF_RE.finditer(out):
+            prefix_slice = out[last_end : match.start()]
+            if prefix_slice:
+                running_len += len(prefix_slice)
+                if running_len > _MAX_EXPANDED_SIZE:
+                    if "__expansion_budget__" not in unresolved:
+                        unresolved.append("__expansion_budget__")
+                    return text, unresolved, cyclic
+                pieces.append(prefix_slice)
+            last_end = match.end()
+
+            repl, size_exceeded = _eval_match(match, running_len)
+            if size_exceeded:
+                if "__expansion_budget__" not in unresolved:
+                    unresolved.append("__expansion_budget__")
+                return text, unresolved, cyclic
+            running_len += len(repl)
+            if running_len > _MAX_EXPANDED_SIZE:
+                if "__expansion_budget__" not in unresolved:
+                    unresolved.append("__expansion_budget__")
+                return text, unresolved, cyclic
+            pieces.append(repl)
+
+        tail = out[last_end:]
+        if tail:
+            running_len += len(tail)
+            if running_len > _MAX_EXPANDED_SIZE:
+                if "__expansion_budget__" not in unresolved:
+                    unresolved.append("__expansion_budget__")
+                return text, unresolved, cyclic
+            pieces.append(tail)
+
+        new_out = "".join(pieces)
         if "__expansion_budget__" in unresolved or not changed or new_out == out:
             out = new_out
             break
@@ -367,10 +420,24 @@ def _parse_makefile_file(
     info: StaticMakeInfo,
     active_includes: set[Path],
     depth: int = 0,
+    include_budget: list[int] | None = None,
 ) -> None:
+    if include_budget is None:
+        include_budget = [256]
     resolved = makefile.resolve()
-    if depth > 8 or resolved in active_includes or not resolved.is_file():
+    if resolved in active_includes or not resolved.is_file():
         return
+    if depth > 8 or include_budget[0] <= 0:
+        item = UnresolvedItem(
+            kind="include",
+            name=resolved.name,
+            reason="Makefile include depth or visit budget exceeded.",
+            source=str(resolved),
+        )
+        if item not in info.unresolved:
+            info.unresolved.append(item)
+        return
+    include_budget[0] -= 1
     active_includes.add(resolved)
     if resolved != info.makefile and resolved not in info.included_files:
         info.included_files.append(resolved)
@@ -384,6 +451,7 @@ def _parse_makefile_file(
             info=info,
             active_includes=active_includes,
             depth=depth,
+            include_budget=include_budget,
         )
     finally:
         active_includes.discard(resolved)
@@ -405,6 +473,7 @@ def _parse_makefile_body(
     info: StaticMakeInfo,
     active_includes: set[Path],
     depth: int,
+    include_budget: list[int],
 ) -> None:
     text = resolved.read_text(encoding="utf-8", errors="replace")
     # Stack of `(any_branch_matched_so_far, current_branch_active, suppressed_cond_block)`.
@@ -567,6 +636,7 @@ def _parse_makefile_body(
                         info=info,
                         active_includes=active_includes,
                         depth=depth + 1,
+                        include_budget=include_budget,
                     )
                 elif not optional:
                     info.unresolved.append(
@@ -740,6 +810,7 @@ def parse_makefile_static(
     env_map = dict(os.environ if env is None else env)
     info = StaticMakeInfo(makefile=resolved)
     variables: dict[str, MakeVar] = {}
+    include_budget = [256]
     _parse_makefile_file(
         resolved,
         curdir=curdir,
@@ -747,6 +818,7 @@ def parse_makefile_static(
         env=env_map,
         info=info,
         active_includes=set(),
+        include_budget=include_budget,
     )
 
     # Re-expand deferred (`=`) variables once all includes have been read (never `:=`/`::=`).
@@ -870,7 +942,8 @@ def parse_makefile_static(
     for var_name, mv in variables.items():
         if _is_imported_make_var(var_name):
             imported_or_referenced_vars.add(var_name)
-            imported_or_referenced_vars.update(mv.referenced_vars)
+            if not mv.immediate:
+                imported_or_referenced_vars.update(mv.referenced_vars)
 
     seen_unres: set[str] = {u.name for u in info.unresolved}
     for var_name, mv in variables.items():

@@ -660,3 +660,78 @@ def test_round2_toml_symlink_and_recipe_make_cond(
     rep_clean = analyze_path(mk_dir, probe_make=True, make_targets=("sim",))
     assert not any(u.kind == "make_cond" for u in rep_clean.candidates[0].unresolved)
     assert rep_clean.candidates[0].rtl_defines == {"FROM_PROBE": True}
+
+    # Quoted semicolon in dry-run (`'-DMSG="a;b"'`) is not treated as compound shell syntax.
+    monkeypatch.setattr(
+        disc_mod,
+        "probe_makefile",
+        lambda *_a, **_kw: MakeProbeResult(
+            variables={},
+            dry_run_lines=["verilator '-DMSG=\"a;b\"' -DFROM_PROBE top.sv"],
+            warnings=[],
+        ),
+    )
+    rep_quoted = analyze_path(mk_dir, probe_make=True, make_targets=("sim",))
+    assert not any(u.kind == "make_cond" for u in rep_quoted.candidates[0].unresolved)
+
+
+def test_round3_nested_params_vhdl_block_comments_and_register_preflight(tmp_path: Path) -> None:
+    # 1. 3-level nested `#(...)` SV instantiation + `-y` lookup, and VHDL-2008 `/* ... */` comments.
+    ext = tmp_path / "lib3"
+    ext.mkdir()
+    (ext / "deep_leaf.sv").write_text(
+        "module deep_leaf #(parameter int W = 1) (input logic clk); endmodule\n", encoding="utf-8"
+    )
+    sv_dir = tmp_path / "sv_deep"
+    sv_dir.mkdir()
+    (sv_dir / "files.f").write_text("-y ../lib3\ntop.sv\n", encoding="utf-8")
+    (sv_dir / "top.sv").write_text(
+        "module top #(parameter int WIDTH = 8) (input logic clk);\n"
+        "  deep_leaf #(.W($clog2((WIDTH + 1)))) u_leaf (.clk(clk));\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    rep_sv = analyze_path(sv_dir)
+    assert not rep_sv.candidates[0].incomplete, rep_sv.candidates[0].unresolved
+    assert "../lib3/deep_leaf.sv" in rep_sv.candidates[0].rtl_sources
+
+    vhdl_dir = tmp_path / "vhdl2008_cmt"
+    vhdl_dir.mkdir()
+    (vhdl_dir / "top.vhdl").write_text(
+        "/* use work.nonexistent_pkg.all; */\nentity top is end entity;\n", encoding="utf-8"
+    )
+    assert not analyze_path(vhdl_dir).candidates[0].incomplete
+
+    # 2. Immediate `:=` assignment before later cyclic reassignment does not flag a blocking cycle.
+    mk_imm = tmp_path / "mk_imm"
+    mk_imm.mkdir()
+    (mk_imm / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (mk_imm / "Makefile").write_text(
+        "BASE = top.sv\nVERILOG_SOURCES := $(BASE)\nBASE = $(BASE)\n", encoding="utf-8"
+    )
+    assert not analyze_path(mk_imm).candidates[0].incomplete
+
+    # 3. `--register-in` handles plain-scalar apostrophes in flow list and rejects missing entries preflight.
+    apos_root = tmp_path / "apos"
+    (apos_root / "owner's").mkdir(parents=True)
+    (apos_root / "owner's" / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
+    (apos_root / "owner's" / "a.yaml").write_text(
+        "name: a\nrtl:\n  sources:\n    - a.sv\n", encoding="utf-8"
+    )
+    apos_proj = apos_root / "xedaproject.yaml"
+    apos_proj.write_text("designs: [{file: owner's/a.yaml}]\n", encoding="utf-8")
+    b_dir = apos_root / "b"
+    b_dir.mkdir()
+    (b_dir / "b.sv").write_text("module b; endmodule\n", encoding="utf-8")
+    res_b = emit_import(analyze_path(b_dir, name="b"), register_in=apos_proj)
+    assert not res_b.validation_errors
+    assert set(Project.load(apos_proj).designs) == {"a", "b"}
+
+    broken_proj = tmp_path / "broken_xedaproject.yaml"
+    broken_proj.write_text("designs: [{file: missing_old.yaml}]\n", encoding="utf-8")
+    c_dir = tmp_path / "c_mod"
+    c_dir.mkdir()
+    (c_dir / "c.sv").write_text("module c; endmodule\n", encoding="utf-8")
+    with pytest.raises(OSError):
+        emit_import(analyze_path(c_dir, name="c"), register_in=broken_proj)
+    assert not (c_dir / "c.yaml").exists()

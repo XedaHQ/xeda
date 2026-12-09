@@ -281,6 +281,168 @@ def _lexical_target_path(p: Path) -> Path:
     return norm.parent.resolve() / norm.name
 
 
+def _post_write_target_path(path: Path, planned_targets: set[Path]) -> Path:
+    """Follow symlinks from `path`, stopping if a hop lands on a planned replacement target."""
+    cur = _lexical_target_path(path)
+    for _ in range(40):
+        if cur in planned_targets or not cur.is_symlink():
+            return cur
+        try:
+            link_target = Path(os.readlink(cur))
+        except OSError:
+            return cur
+        next_path = link_target if link_target.is_absolute() else cur.parent / link_target
+        cur = _lexical_target_path(next_path)
+    return cur
+
+
+def _validate_and_index_project(
+    reg: Path,
+    parsed: Any,
+    *,
+    planned_all_lexical: set[Path],
+    planned_lexical_targets: dict[Path, str],
+    planned_all_names: dict[Path, str],
+) -> tuple[set[Path], dict[str, Path | None]]:
+    """Validate project YAML fields/entries and return `(existing_files, names_to_file)`."""
+    from ...errors import DesignError
+    from ..dataclass import removed_inputs_in, removed_message
+    from ..design import (
+        Design,
+        DesignValidationError,
+        _read_design_file,
+        target_name_problem,
+    )
+    from ..project import PROJECT_KEYS, REMOVED_PROJECT_KEYS
+    from ..utils import ConflictingKeys, expand_hierarchy, flows_table_problems
+
+    if not isinstance(parsed, dict) or not parsed:
+        raise OSError(
+            f"Invalid project file {reg}: top-level YAML document must be a nonempty mapping."
+        )
+
+    copy = dict(parsed)
+    entries = {"designs": copy.pop("designs")} if "designs" in copy else {}
+    try:
+        copy = expand_hierarchy(copy)
+    except ConflictingKeys as exc:
+        raise OSError(f"Invalid project file {reg}: {exc}") from exc
+    for key, replacement in REMOVED_PROJECT_KEYS.items():
+        if key in copy:
+            raise OSError(f"Invalid project file {reg}: {removed_message(key, replacement, None)}")
+    if "designs" in copy:
+        raise OSError(
+            f"Invalid project file {reg}: a dotted key cannot reach into the design entries: "
+            "write each one under `designs:`."
+        )
+    copy.update(entries)
+    unknown = [key for key in copy if key not in PROJECT_KEYS]
+    if unknown:
+        raise OSError(
+            f"Invalid project file {reg}: unknown key(s) {', '.join(repr(k) for k in unknown)}."
+        )
+    problems = flows_table_problems(copy.get("flows"))
+    if problems:
+        msg = "; ".join(f"`{k}` {p}" for k, p in problems)
+        raise OSError(f"Invalid project file {reg}: {msg}")
+    default_target = copy.get("default_target")
+    if default_target is not None and (problem := target_name_problem(default_target)):
+        raise OSError(f"Invalid project file {reg}: `default_target`: {problem}")
+    run_root = copy.get("run_root")
+    if run_root is not None and (not isinstance(run_root, str) or not run_root):
+        raise OSError(f"Invalid project file {reg}: `run_root` must be a non-empty path string.")
+
+    raw_designs = copy.get("designs")
+    if raw_designs is not None and not isinstance(raw_designs, list):
+        raise OSError(f"Invalid project file {reg}: `designs` must be a list.")
+
+    existing_files: set[Path] = set()
+    existing_names_to_file: dict[str, Path | None] = {}
+    for idx, entry in enumerate(raw_designs or ()):
+        if not isinstance(entry, dict):
+            raise OSError(
+                f"Invalid existing design entry in {reg}: entry {idx} must be a mapping, got "
+                f"{type(entry).__name__}."
+            )
+        try:
+            table = Design._expanded(entry)
+        except DesignValidationError as exc:
+            raise OSError(f"Invalid existing design entry in {reg}: {exc}") from exc
+
+        if "file" in table:
+            if set(table) != {"file"}:
+                extra = ", ".join(repr(k) for k in table if k != "file")
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: entry {idx} with `file` cannot "
+                    f"contain extra key(s) {extra}."
+                )
+            raw_file_val = table.get("file")
+            if not isinstance(raw_file_val, str) or not raw_file_val:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: entry {idx} `file` must be a "
+                    "non-empty string."
+                )
+            raw_file = raw_file_val
+        else:
+            inline_name = table.get("name")
+            if not isinstance(inline_name, str) or not inline_name:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: entry {idx} needs a non-empty `name`."
+                )
+            for _path, message, _kind in removed_inputs_in(Design, table):
+                raise OSError(f"Invalid existing design entry in {reg} ({inline_name}): {message}")
+            if inline_name in existing_names_to_file:
+                raise FileExistsError(
+                    f"Project {reg} already contains duplicate design name {inline_name!r}."
+                )
+            existing_names_to_file[inline_name] = None
+            continue
+
+        post_p = _post_write_target_path(reg.parent / raw_file, planned_all_lexical)
+        existing_files.add(post_p)
+        if post_p not in planned_all_lexical:
+            if not post_p.is_file():
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: referenced file {raw_file!r} "
+                    f"does not exist."
+                )
+            try:
+                loaded_design = _read_design_file(post_p)
+            except (OSError, DesignError) as exc:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: failed to read {raw_file!r}: {exc}"
+                ) from exc
+            if not isinstance(loaded_design, dict):
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: {raw_file!r} must hold a mapping."
+                )
+            raw_name = loaded_design.get("name")
+            if raw_name is None:
+                entry_name = post_p.stem.removesuffix(".xeda")
+            elif isinstance(raw_name, str) and raw_name:
+                entry_name = raw_name
+            else:
+                raise OSError(
+                    f"Invalid existing design entry in {reg}: {raw_file!r} has invalid `name`."
+                )
+        elif post_p in planned_lexical_targets:
+            entry_name = planned_lexical_targets[post_p]
+        else:
+            entry_name = planned_all_names.get(post_p) or _read_design_name_or_stem(post_p)
+
+        if not entry_name:
+            raise OSError(
+                f"Invalid existing design entry in {reg}: entry {idx} resolved to an empty name."
+            )
+        if entry_name in existing_names_to_file:
+            raise FileExistsError(
+                f"Project {reg} already contains duplicate design name {entry_name!r}."
+            )
+        existing_names_to_file[entry_name] = post_p
+
+    return existing_files, existing_names_to_file
+
+
 def _read_design_name_or_stem(p: Path, explicit_name: str | None = None) -> str:
     if explicit_name:
         return explicit_name
@@ -304,6 +466,7 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
     in_double = False
     escaped = False
     in_comment = False
+    can_start_quote = True
     last_code_idx: int | None = None
     idx = open_idx
     n = len(text)
@@ -312,6 +475,7 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
         if in_comment:
             if ch == "\n":
                 in_comment = False
+                can_start_quote = True
             idx += 1
             continue
         if in_single:
@@ -321,6 +485,7 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
                     idx += 2
                     continue
                 in_single = False
+                can_start_quote = False
             last_code_idx = idx
             idx += 1
             continue
@@ -331,6 +496,7 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
                 escaped = True
             elif ch == '"':
                 in_double = False
+                can_start_quote = False
             last_code_idx = idx
             idx += 1
             continue
@@ -338,12 +504,12 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
             in_comment = True
             idx += 1
             continue
-        if ch == "'":
+        if ch == "'" and can_start_quote:
             in_single = True
             last_code_idx = idx
             idx += 1
             continue
-        if ch == '"':
+        if ch == '"' and can_start_quote:
             in_double = True
             last_code_idx = idx
             idx += 1
@@ -352,6 +518,7 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
             depth += 1
             if depth > 1:
                 last_code_idx = idx
+            can_start_quote = True
             idx += 1
             continue
         if ch == "]":
@@ -359,10 +526,12 @@ def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | N
             if depth == 0:
                 return idx, last_code_idx
             last_code_idx = idx
+            can_start_quote = False
             idx += 1
             continue
         if not ch.isspace():
             last_code_idx = idx
+        can_start_quote = ch.isspace() or ch in ("[", "{", "}", ",", ":")
         idx += 1
     return -1, last_code_idx
 
@@ -468,7 +637,17 @@ def emit_import(
             if not reg.is_file():
                 raise OSError(f"Project path {reg} is not a file.")
             planned_targets = {(report.root / rel).resolve() for rel in files}
-            if reg in planned_targets:
+            planned_all_lexical = {_lexical_target_path(report.root / rel) for rel in files}
+            planned_lexical_targets: dict[Path, str] = {
+                _lexical_target_path(report.root / cand.design_file): cand.name
+                for cand in report.candidates
+                if not cand.incomplete
+            }
+            planned_all_names: dict[Path, str] = {
+                _lexical_target_path(report.root / cand.design_file): cand.name
+                for cand in report.candidates
+            }
+            if reg in planned_targets or reg in planned_all_lexical:
                 raise FileExistsError(
                     f"Generated design file {reg} would overwrite `--register-in` project file."
                 )
@@ -480,42 +659,27 @@ def emit_import(
                 raise OSError(f"Failed to parse project file {reg}: {exc}") from exc
 
             if parsed_reg is not None:
-                if not isinstance(parsed_reg, dict):
-                    raise OSError(
-                        f"Invalid project file {reg}: top-level YAML document must be a mapping."
-                    )
-                raw_designs = parsed_reg.get("designs")
-                if raw_designs is not None and not isinstance(raw_designs, list):
-                    raise OSError(f"Invalid project file {reg}: `designs` must be a list.")
-                for entry in raw_designs or ():
-                    if isinstance(entry, dict) and isinstance(entry.get("file"), str):
-                        p = _lexical_target_path(reg.parent / entry["file"])
-                        existing_files.add(p)
-                        explicit_name = (
-                            entry["name"]
-                            if isinstance(entry.get("name"), str) and entry["name"]
-                            else None
-                        )
-                        existing_names_to_file[_read_design_name_or_stem(p, explicit_name)] = p
-                    elif isinstance(entry, dict) and entry.get("name") is not None:
-                        existing_names_to_file[str(entry["name"])] = None
-                    elif isinstance(entry, str):
-                        p = _lexical_target_path(reg.parent / entry)
-                        existing_files.add(p)
-                        existing_names_to_file[_read_design_name_or_stem(p)] = p
+                existing_files, existing_names_to_file = _validate_and_index_project(
+                    reg,
+                    parsed_reg,
+                    planned_all_lexical=planned_all_lexical,
+                    planned_lexical_targets=planned_lexical_targets,
+                    planned_all_names=planned_all_names,
+                )
 
             additions: list[str] = []
+            seen_ready_names = dict(existing_names_to_file)
             for cand in report.candidates:
                 if cand.incomplete:
                     continue
+                if not cand.name:
+                    raise OSError("Design name must be non-empty.")
                 cand_abs = _lexical_target_path(report.root / cand.design_file)
-                if (
-                    cand.name in existing_names_to_file
-                    and existing_names_to_file[cand.name] != cand_abs
-                ):
+                if cand.name in seen_ready_names and seen_ready_names[cand.name] != cand_abs:
                     raise FileExistsError(
                         f"Project {reg} already declares a design named {cand.name!r}."
                     )
+                seen_ready_names[cand.name] = cand_abs
                 ready_targets.append((cand.name, cand_abs))
                 if cand_abs not in existing_files:
                     rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
@@ -529,12 +693,13 @@ def emit_import(
                     raise OSError(
                         f"Failed to update project file {reg}: resulting YAML is invalid ({exc})."
                     ) from exc
-                if not isinstance(parsed_updated, dict) or not isinstance(
-                    parsed_updated.get("designs"), list
-                ):
-                    raise OSError(
-                        f"Failed to update project file {reg}: resulting `designs` must be a list."
-                    )
+                _validate_and_index_project(
+                    reg,
+                    parsed_updated,
+                    planned_all_lexical=planned_all_lexical,
+                    planned_lexical_targets=planned_lexical_targets,
+                    planned_all_names=planned_all_names,
+                )
                 updated_reg_text = candidate_text
 
         for rel, content in sorted(files.items()):

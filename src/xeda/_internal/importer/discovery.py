@@ -293,6 +293,135 @@ def _bsc_has_recognized_flag(tokens: Sequence[str]) -> bool:
     return False
 
 
+def _has_compound_shell_syntax(line: str) -> bool:
+    """Return True when `line` contains `cd` or unquoted compound shell operators."""
+    stripped = line.lstrip("@- \t")
+    if stripped == "cd" or stripped.startswith(("cd ", "cd\t")):
+        return True
+    in_single = False
+    in_double = False
+    escaped = False
+    idx = 0
+    n = len(stripped)
+    while idx < n:
+        ch = stripped[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if escaped:
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            idx += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "`" or (ch == "$" and idx + 1 < n and stripped[idx + 1] == "("):
+                return True
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch in (";", "`"):
+            return True
+        elif ch == "$" and idx + 1 < n and stripped[idx + 1] == "(":
+            return True
+        elif ch in ("&", "|") and idx + 1 < n and stripped[idx + 1] == ch:
+            return True
+        idx += 1
+    return in_single or in_double or escaped
+
+
+def _reconcile_probed_bsc_flags(
+    make_info: StaticMakeInfo,
+    pvars: Mapping[str, str],
+    makefile: Path,
+    env: Mapping[str, str] | None,
+) -> None:
+    """Replace static BSC flag state when probed `BSC_COMP_FLAGS` overrides it."""
+    import shlex
+
+    from .makefile_static import MakeVar, _expand_expr, _extract_bsc_flags
+
+    overridden_bf_keys = [k for k in ("BSC_COMP_FLAGS", "BSC_COMPILATION_FLAGS") if pvars.get(k)]
+    if not overridden_bf_keys:
+        return
+
+    had_flag_tb_top = any(p.field == "tb.top" for p in make_info.provenance)
+    make_info.bsc_cpp = False
+    make_info.bsc_defines.clear()
+    make_info.bsc_c_sources.clear()
+    if had_flag_tb_top and not pvars.get("TOPMODULE") and not pvars.get("TOP_MODULE"):
+        make_info.bsc_top_module = None
+    make_info.provenance = [
+        p for p in make_info.provenance if p.field not in ("flows.bsc.cpp", "rtl.defines", "tb.top")
+    ]
+
+    recipe_vars = dict(make_info.variables)
+    for bf_key in overridden_bf_keys:
+        old_mv = recipe_vars.get(bf_key)
+        recipe_vars[bf_key] = MakeVar(
+            name=bf_key,
+            raw=pvars[bf_key],
+            expanded=pvars[bf_key],
+            source=old_mv.source if old_mv is not None else makefile,
+            line=old_mv.line if old_mv is not None else 0,
+            known=True,
+            immediate=True,
+        )
+    env_map = dict(os.environ if env is None else env)
+    curdir = makefile.resolve().parent
+
+    for var_name, mv in make_info.variables.items():
+        if var_name in overridden_bf_keys:
+            continue
+        if var_name.startswith("BSC_COMP_FLAG") or var_name in (
+            "BSC_FLAGS",
+            "BSCFLAGS",
+            "BSVFLAGS",
+            "BSC_COMPILATION_FLAGS",
+        ):
+            val_text = (
+                mv.expanded
+                if mv.immediate
+                else _expand_expr(mv.raw, recipe_vars, env_map, curdir=curdir)[0]
+            )
+            try:
+                st_toks = shlex.split(val_text)
+            except ValueError:
+                st_toks = val_text.split()
+            _extract_bsc_flags(st_toks, make_info, mv.source, mv.line)
+
+    for bf_key in overridden_bf_keys:
+        try:
+            bf_toks = shlex.split(pvars[bf_key])
+        except ValueError:
+            bf_toks = pvars[bf_key].split()
+        _extract_bsc_flags(bf_toks, make_info, makefile, 0)
+
+    for src, line_no, raw_recipe in make_info.recipes:
+        exp_recipe, _ = _expand_expr(raw_recipe, recipe_vars, env_map, curdir=curdir)
+        try:
+            r_toks = shlex.split(exp_recipe)
+        except ValueError:
+            r_toks = exp_recipe.split()
+        if r_toks and Path(r_toks[0].lstrip("@-")).name == "bsc":
+            _extract_bsc_flags(r_toks[1:], make_info, src, line_no)
+
+    dedup_prov: list[Provenance] = []
+    for p in make_info.provenance:
+        if p not in dedup_prov:
+            dedup_prov.append(p)
+    make_info.provenance = dedup_prov
+
+
 def _analyze_single_dir(
     design_dir: Path,
     *,
@@ -338,13 +467,7 @@ def _analyze_single_dir(
                     for entry in re.split(r"[:\s]+", pvars[bp_key].strip()):
                         if entry and entry not in make_info.bsc_search_paths:
                             make_info.bsc_search_paths.append(entry)
-            for bf_key in ("BSC_COMP_FLAGS", "BSC_COMPILATION_FLAGS"):
-                if pvars.get(bf_key):
-                    try:
-                        bf_toks = shlex.split(pvars[bf_key])
-                    except ValueError:
-                        bf_toks = pvars[bf_key].split()
-                    _extract_bsc_flags(bf_toks, make_info, makefile, 0)
+            _reconcile_probed_bsc_flags(make_info, pvars, makefile, env)
             for src_key in ("VERILOG_SOURCES", "VHDL_SOURCES"):
                 if pvars.get(src_key):
                     static_mv = make_info.variables.get(src_key)
@@ -375,12 +498,7 @@ def _analyze_single_dir(
             dry_run_extracted = False
             dry_run_has_compound_shell = False
             for line in probed.dry_run_lines:
-                stripped_line = line.lstrip("@- \t")
-                if (
-                    stripped_line == "cd"
-                    or stripped_line.startswith(("cd ", "cd\t"))
-                    or any(op in line for op in ("&&", "||", ";", "$(", "`"))
-                ):
+                if _has_compound_shell_syntax(line):
                     dry_run_has_compound_shell = True
                 try:
                     toks = shlex.split(line)

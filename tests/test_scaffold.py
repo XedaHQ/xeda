@@ -253,6 +253,9 @@ def test_rollback_verifies_inodes_before_unlinking(
         skill_md = dest / "xeda" / "SKILL.md"
         skill_md.parent.mkdir(parents=True, exist_ok=True)
         skill_md.write_text("created concurrently\n", encoding="utf-8")
+        other_tmp = tmp_path / "ext_replacement.yaml"
+        other_tmp.write_text("replaced: true\n", encoding="utf-8")
+        os.replace(other_tmp, concurrent_dir / "concurrent_proj.yaml")
         raise FileExistsError("created concurrently")
 
     monkeypatch.setattr("xeda._internal.agent_skill.install_skill", _concurrent_create_and_fail)
@@ -261,7 +264,10 @@ def test_rollback_verifies_inodes_before_unlinking(
     assert (concurrent_dir / ".claude" / "skills" / "xeda" / "SKILL.md").read_text(
         encoding="utf-8"
     ) == "created concurrently\n"
-    assert not (concurrent_dir / "concurrent_proj.yaml").exists()
+    assert (concurrent_dir / "concurrent_proj.yaml").read_text(
+        encoding="utf-8"
+    ) == "replaced: true\n"
+    assert not (concurrent_dir / "rtl" / "concurrent_proj.sv").exists()
 
 
 def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> None:
