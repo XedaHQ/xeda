@@ -2762,21 +2762,6 @@ REVIEWED_WRITES = [
         "creates a link of its own under `bsc_search/<index>/`, which the run emptied just before",
     ),
     (
-        "agent_skill.py",
-        'flows_md.write_text(generate_flows_reference(), encoding="utf-8")',
-        f"`xeda skill install` into the directory the user names: {_OUTSIDE_RUNS}",
-    ),
-    (
-        "agent_skill.py",
-        'shutil.copyfile(reference, target / "references" / reference.name)',
-        f"`xeda skill install`: {_OUTSIDE_RUNS}",
-    ),
-    (
-        "agent_skill.py",
-        'shutil.copyfile(source / "SKILL.md", target / "SKILL.md")',
-        f"`xeda skill install`: {_OUTSIDE_RUNS}",
-    ),
-    (
         "tool_store.py",
         "payload.rename(plan.location)",
         "the install command writes the tool store, outside a run: a rename of its own complete "

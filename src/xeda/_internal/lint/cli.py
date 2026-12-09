@@ -252,7 +252,7 @@ def add_lint_command(
                 )
                 for detail in diag.details[:3]:
                     click.echo(f"  {detail}")
-            if res.error and res.unparsed_output:
+            if (res.error or res.outcome == "failed") and res.unparsed_output:
                 for raw_line in res.unparsed_output.splitlines()[:10]:
                     click.echo(f"  {raw_line}", err=res.outcome == "failed")
             err_tail = f" ({res.error})" if res.error else ""

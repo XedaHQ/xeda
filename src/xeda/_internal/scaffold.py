@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import difflib
 import keyword
+import os
 import re
 import shlex
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -31,100 +33,252 @@ _HDL_SUFFIXES = frozenset({".sv", ".v", ".vhd", ".vhdl", ".bsv", ".bs"})
 
 _SV_RESERVED = frozenset(
     {
+        "accept_on",
+        "alias",
         "always",
         "always_comb",
         "always_ff",
         "always_latch",
         "and",
+        "assert",
         "assign",
+        "assume",
         "automatic",
+        "before",
         "begin",
+        "bind",
+        "bins",
+        "binsof",
         "bit",
+        "break",
         "buf",
+        "bufif0",
+        "bufif1",
         "byte",
         "case",
         "casex",
         "casez",
+        "cell",
+        "chandle",
+        "checker",
         "class",
         "clocking",
+        "cmos",
+        "config",
         "const",
+        "constraint",
+        "context",
+        "continue",
+        "cover",
+        "covergroup",
+        "coverpoint",
+        "cross",
+        "deassign",
         "default",
+        "defparam",
+        "design",
+        "disable",
+        "dist",
         "do",
         "edge",
         "else",
         "end",
         "endcase",
+        "endchecker",
+        "endclass",
+        "endclocking",
+        "endconfig",
         "endfunction",
         "endgenerate",
+        "endgroup",
+        "endinterface",
         "endmodule",
         "endpackage",
+        "endprimitive",
+        "endprogram",
+        "endproperty",
+        "endspecify",
+        "endsequence",
+        "endtable",
         "endtask",
         "enum",
         "event",
+        "eventually",
+        "expect",
         "export",
+        "extends",
         "extern",
         "final",
+        "first_match",
         "for",
+        "force",
+        "foreach",
         "forever",
         "fork",
+        "forkjoin",
         "function",
         "generate",
         "genvar",
+        "global",
+        "highz0",
+        "highz1",
         "if",
         "iff",
+        "ifnone",
+        "ignore_bins",
+        "illegal_bins",
+        "implements",
+        "implies",
         "import",
+        "incdir",
+        "include",
         "initial",
         "inout",
         "input",
+        "inside",
+        "instance",
         "int",
         "integer",
+        "interconnect",
         "interface",
+        "intersect",
         "join",
+        "join_any",
+        "join_none",
+        "large",
+        "let",
+        "liblist",
+        "library",
+        "local",
         "localparam",
         "logic",
         "longint",
         "macromodule",
+        "matches",
+        "medium",
         "modport",
         "module",
         "nand",
         "negedge",
+        "nettype",
+        "new",
+        "nexttime",
+        "nmos",
         "nor",
+        "noshowcancelled",
         "not",
+        "notif0",
+        "notif1",
+        "null",
         "or",
         "output",
         "package",
         "packed",
         "parameter",
+        "pmos",
         "posedge",
         "primitive",
         "priority",
         "program",
         "property",
+        "protected",
+        "pull0",
+        "pull1",
+        "pulldown",
+        "pullup",
+        "pulsestyle_ondetect",
+        "pulsestyle_onevent",
+        "pure",
+        "rand",
+        "randc",
+        "randcase",
+        "randsequence",
+        "rcmos",
+        "real",
+        "realtime",
+        "ref",
         "reg",
+        "reject_on",
+        "release",
         "repeat",
+        "restrict",
         "return",
+        "rnmos",
+        "rpmos",
+        "rtran",
+        "rtranif0",
+        "rtranif1",
+        "s_always",
+        "s_eventually",
+        "s_nexttime",
+        "s_until",
+        "s_until_with",
+        "scalared",
         "sequence",
         "shortint",
+        "shortreal",
+        "showcancelled",
         "signed",
+        "small",
+        "soft",
+        "solve",
+        "specify",
+        "specparam",
         "static",
         "string",
+        "strong",
+        "strong0",
+        "strong1",
         "struct",
+        "super",
         "supply0",
         "supply1",
+        "sync_accept_on",
+        "sync_reject_on",
+        "table",
+        "tagged",
         "task",
+        "this",
+        "throughout",
         "time",
+        "timeprecision",
+        "timeunit",
+        "tran",
+        "tranif0",
+        "tranif1",
         "tri",
+        "tri0",
+        "tri1",
+        "triand",
+        "trior",
+        "trireg",
+        "type",
         "typedef",
         "union",
         "unique",
         "unique0",
         "unsigned",
+        "until",
+        "until_with",
+        "untyped",
+        "use",
+        "uwire",
         "var",
+        "vectored",
         "virtual",
         "void",
         "wait",
+        "wait_order",
+        "wand",
+        "weak",
+        "weak0",
+        "weak1",
         "while",
+        "wildcard",
         "wire",
+        "with",
+        "within",
+        "wor",
         "xnor",
         "xor",
     }
@@ -248,6 +402,7 @@ _VHDL_RESERVED = frozenset(
 _TEMPLATE_IDENTS = frozenset(
     {"rst", "en", "count", "done", "r_count", "width", "g_width", "dut", "rtl", "sim"}
 )
+_SV_TEMPLATE_IDENTS = frozenset({"WIDTH", "rst", "en", "count", "dut"})
 
 
 def _reserved_for_lang(lang: str) -> frozenset[str]:
@@ -625,7 +780,7 @@ def plan_scaffold(
 ) -> ScaffoldPlan:
     """Build the in-memory file map for a new Xeda design or project."""
     board_data = _validate_board_and_platform(board, platform)
-    root = target_dir.resolve()
+    root = Path(os.path.abspath(target_dir))
     design_name = _sanitize_name(name or root.name, lang)
     tb_kind = _resolve_tb_kind(lang, tb)
     clk_port, clk_constraint = _parse_clock_spec(clock, lang)
@@ -642,10 +797,21 @@ def plan_scaffold(
             f"Custom clock port {clk_port!r} is not supported for Bluespec starter templates "
             "(`bsc` generates `CLK`); use `--clock CLK:<period_or_freq>`."
         )
-    if lang not in ("bsv", "bh"):
+    if lang in ("sv", "verilog"):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", clk_port):
+            raise click.ClickException(f"Clock port {clk_port!r} is not a valid HDL identifier.")
+        if clk_port in _reserved_for_lang(lang):
+            raise click.ClickException(
+                f"Clock port {clk_port!r} is a reserved {lang.upper()} keyword."
+            )
+        if clk_port in _SV_TEMPLATE_IDENTS or clk_port in {design_name, f"tb_{design_name}"}:
+            raise click.ClickException(
+                f"Clock port {clk_port!r} collides with a starter template identifier."
+            )
+    elif lang == "vhdl":
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", clk_port):
             raise click.ClickException(f"Clock port {clk_port!r} is not a valid HDL identifier.")
-        if lang == "vhdl" and ("__" in clk_port or clk_port.endswith("_")):
+        if "__" in clk_port or clk_port.endswith("_"):
             raise click.ClickException(
                 f"Clock port {clk_port!r} is not a valid VHDL basic identifier."
             )
@@ -820,14 +986,133 @@ def plan_scaffold(
     )
 
 
+def _preflight_destinations(
+    root: Path,
+    rel_files: Iterable[str],
+    *,
+    force: bool,
+    extra_dirs: Iterable[Path] = (),
+    forbid_existing_dirs: Iterable[Path] = (),
+) -> None:
+    """Validate destination paths before creating directories or writing scaffold files."""
+    cur = root
+    while True:
+        if cur.is_symlink():
+            raise OSError(f"Refusing to traverse symlink {cur}")
+        if cur.exists():
+            if not cur.is_dir():
+                raise FileExistsError(
+                    f"Path component {cur} already exists and is not a directory."
+                )
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    rel_list = sorted(set(rel_files))
+    checked_dirs: set[Path] = {root}
+
+    def _check_under_root(dir_path: Path) -> None:
+        rel_dir = dir_path.relative_to(root)
+        step = root
+        for part in rel_dir.parts:
+            step = step / part
+            if step in checked_dirs:
+                continue
+            if step.is_symlink():
+                raise OSError(f"Refusing to traverse symlink {step}")
+            if step.exists() and not step.is_dir():
+                raise FileExistsError(
+                    f"Path component {step} already exists and is not a directory."
+                )
+            checked_dirs.add(step)
+
+    for rel in rel_list:
+        parent = (root / rel).parent
+        if parent != root:
+            _check_under_root(parent)
+    for extra in extra_dirs:
+        if extra != root:
+            _check_under_root(extra)
+
+    for forbidden in forbid_existing_dirs:
+        if forbidden.exists() or forbidden.is_symlink():
+            raise FileExistsError(
+                f"Refusing to overwrite existing skill directory {forbidden}. "
+                "Pass --force to overwrite."
+            )
+
+    for rel in rel_list:
+        dst = root / rel
+        if dst.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink {dst}")
+        if dst.exists() and dst.is_dir():
+            raise IsADirectoryError(f"Refusing to overwrite directory {dst}")
+
+    if not force:
+        collisions = [rel for rel in rel_list if (root / rel).exists()]
+        if collisions:
+            joined = ", ".join(collisions)
+            raise FileExistsError(
+                f"Refusing to overwrite existing file(s): {joined}. Pass --force to overwrite."
+            )
+
+
+def _snapshot_new_paths(
+    root: Path, rel_files: Iterable[str], extra_dirs: Iterable[Path] = ()
+) -> tuple[list[Path], list[Path]]:
+    """Record planned files and directories that do not exist yet for rollback on failure."""
+    new_files: list[Path] = []
+    dir_candidates: set[Path] = set()
+    cur = root
+    while not os.path.lexists(cur):
+        dir_candidates.add(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    for rel in sorted(set(rel_files)):
+        dst = root / rel
+        if not os.path.lexists(dst):
+            new_files.append(dst)
+        parent = dst.parent
+        while parent != root and parent.is_relative_to(root):
+            if not os.path.lexists(parent):
+                dir_candidates.add(parent)
+            parent = parent.parent
+
+    for extra in extra_dirs:
+        parent = extra
+        while parent != root and parent.is_relative_to(root):
+            if not os.path.lexists(parent):
+                dir_candidates.add(parent)
+            parent = parent.parent
+
+    new_dirs = sorted(dir_candidates, key=lambda p: len(p.parts), reverse=True)
+    return new_files, new_dirs
+
+
+def _rollback_scaffold(new_files: Iterable[Path], new_dirs: Iterable[Path]) -> None:
+    """Remove files and empty directories created during a failed scaffold attempt."""
+    for created_file in new_files:
+        if os.path.lexists(created_file) and (
+            created_file.is_symlink() or not created_file.is_dir()
+        ):
+            try:
+                created_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for created_dir in new_dirs:
+        if created_dir.is_dir() and not created_dir.is_symlink():
+            try:
+                created_dir.rmdir()
+            except OSError:
+                pass
+
+
 def write_scaffold(plan: ScaffoldPlan, *, force: bool = False) -> list[Path]:
     """Write every file in `plan` to disk, refusing to overwrite existing files without `force`."""
-    collisions = [rel for rel in sorted(plan.files) if (plan.root / rel).exists()]
-    if collisions and not force:
-        joined = ", ".join(collisions)
-        raise FileExistsError(
-            f"Refusing to overwrite existing file(s): {joined}. Pass --force to overwrite."
-        )
+    _preflight_destinations(plan.root, plan.files, force=force)
     from .utils import replacing_file
 
     written: list[Path] = []
@@ -835,6 +1120,8 @@ def write_scaffold(plan: ScaffoldPlan, *, force: bool = False) -> list[Path]:
     for rel, content in sorted(plan.files.items()):
         dest = plan.root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink {dest}")
         with replacing_file(dest, "w", encoding="utf-8") as fh:
             fh.write(content)
         written.append(dest)
@@ -842,7 +1129,7 @@ def write_scaffold(plan: ScaffoldPlan, *, force: bool = False) -> list[Path]:
 
 
 def _existing_hdl_files(directory: Path) -> list[Path]:
-    if not directory.is_dir():
+    if not directory.is_dir() or directory.is_symlink():
         return []
     found: list[Path] = []
     for p in directory.rglob("*"):
@@ -943,7 +1230,13 @@ def _execute_scaffold(
     if json_flag:
         machine_readable_mode()
 
-    if mode == "new" and target_dir.exists() and any(target_dir.iterdir()) and not force:
+    if (
+        mode == "new"
+        and target_dir.is_dir()
+        and not target_dir.is_symlink()
+        and any(target_dir.iterdir())
+        and not force
+    ):
         msg = (
             f"Directory {target_dir} already exists and is not empty. "
             "Use `xeda init`, `xeda import`, or pass --force."
@@ -986,11 +1279,13 @@ def _execute_scaffold(
         sys.exit(2)
 
     skill_files: list[str] = []
+    planned_skill_rels: list[str] = []
+    skill_target: Path | None = None
     if with_skill:
-        from .agent_skill import SKILL_NAME, default_skill_dir, install_skill, skill_source_dir
+        from .agent_skill import SKILL_NAME, default_skill_dir, skill_source_dir
 
         skill_target = default_skill_dir(plan.root) / SKILL_NAME
-        planned_skill_rels: list[str] = [str((skill_target / "SKILL.md").relative_to(plan.root))]
+        planned_skill_rels = [str((skill_target / "SKILL.md").relative_to(plan.root))]
         with skill_source_dir() as src_dir:
             for ref in sorted((src_dir / "references").glob("*.md")):
                 planned_skill_rels.append(
@@ -1000,41 +1295,60 @@ def _execute_scaffold(
         if flows_ref not in planned_skill_rels:
             planned_skill_rels.append(flows_ref)
         planned_skill_rels.sort()
-
-        if not force and not dry_run and skill_target.exists():
-            msg = (
-                f"Refusing to overwrite existing skill directory {skill_target}. "
-                "Pass --force to overwrite."
-            )
-            if json_flag:
-                emit_structured(failure_document("path_exists", msg), "json")
-            else:
-                click.echo(f"Error: {msg}", err=True)
-            sys.exit(1)
         if dry_run:
             skill_files = planned_skill_rels
 
     if not dry_run:
+        all_rels = [*plan.files, *(planned_skill_rels if with_skill else ())]
+        extra_dirs: tuple[Path, ...] = (
+            (skill_target, skill_target / "references") if skill_target is not None else ()
+        )
+        forbid_dirs: tuple[Path, ...] = (
+            (skill_target,) if (skill_target is not None and not force) else ()
+        )
         try:
-            write_scaffold(plan, force=force)
+            _preflight_destinations(
+                plan.root,
+                all_rels,
+                force=force,
+                extra_dirs=extra_dirs,
+                forbid_existing_dirs=forbid_dirs,
+            )
         except FileExistsError as exc:
             if json_flag:
                 emit_structured(failure_document("path_exists", str(exc)), "json")
             else:
                 click.echo(f"Error: {exc}", err=True)
             sys.exit(1)
-        if with_skill:
-            from .agent_skill import default_skill_dir, install_skill
+        except OSError as exc:
+            if json_flag:
+                emit_structured(failure_document("io_error", str(exc)), "json")
+            else:
+                click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
 
-            try:
+        new_files, new_dirs = _snapshot_new_paths(plan.root, all_rels, extra_dirs)
+        try:
+            write_scaffold(plan, force=force)
+            if with_skill:
+                from .agent_skill import default_skill_dir, install_skill
+
                 installed = install_skill(default_skill_dir(plan.root), force=force)
-            except OSError as exc:
-                if json_flag:
-                    emit_structured(failure_document("io_error", str(exc)), "json")
-                else:
-                    click.echo(f"Error: {exc}", err=True)
-                sys.exit(1)
-            skill_files = [str(p.relative_to(plan.root)) for p in installed]
+                skill_files = [str(p.relative_to(plan.root)) for p in installed]
+        except FileExistsError as exc:
+            _rollback_scaffold(new_files, new_dirs)
+            if json_flag:
+                emit_structured(failure_document("path_exists", str(exc)), "json")
+            else:
+                click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
+        except OSError as exc:
+            _rollback_scaffold(new_files, new_dirs)
+            if json_flag:
+                emit_structured(failure_document("io_error", str(exc)), "json")
+            else:
+                click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
 
     doc = {**plan.to_dict(), "dry_run": dry_run, "skill_files": skill_files}
     if json_flag:

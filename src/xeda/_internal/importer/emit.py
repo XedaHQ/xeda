@@ -2,20 +2,37 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..utils import replacing_file
 from .model import ImportCandidate, ImportReport
 
 _YAML_SPECIAL_RE = re.compile(
-    r"^(?:true|false|null|~|[-+]?(?:0|[1-9][0-9]*)|0o[0-7]+|0x[0-9a-fA-F]+|"
+    r"^(?:true|false|yes|no|on|off|null|~|[-+]?(?:0|[1-9][0-9]*)|0o[0-7]+|0x[0-9a-fA-F]+|"
     r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|nan))$",
     re.IGNORECASE,
 )
+
+_REGISTER_LOCKS_GUARD = threading.Lock()
+_REGISTER_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _REGISTER_LOCKS_GUARD:
+        lock = _REGISTER_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _REGISTER_LOCKS[resolved] = lock
+        return lock
 
 
 def _yaml_str(val: str) -> str:
@@ -279,65 +296,133 @@ def emit_import(
     if dry_run:
         return EmitResult(files=files, written=())
 
-    collisions = [rel for rel in sorted(files) if (report.root / rel).exists()]
-    if collisions and not force:
-        raise FileExistsError(
-            f"Refusing to overwrite existing file(s): {', '.join(collisions)}. "
-            "Pass --force to overwrite."
-        )
+    resolved_root = report.root.resolve()
+    for rel in sorted(files):
+        if not (report.root / rel).resolve().is_relative_to(resolved_root):
+            raise OSError(f"Planned output path {rel!r} escapes import root {resolved_root}.")
 
     reg: Path | None = None
     if register_in is not None and not report.project_mode and report.candidates:
         reg = register_in.resolve()
-        if not reg.is_file():
-            raise FileNotFoundError(f"Project file {reg} does not exist.")
-        planned_targets = {(report.root / rel).resolve() for rel in files}
-        if reg in planned_targets:
-            raise FileExistsError(
-                f"Generated design file {reg} would overwrite `--register-in` project file."
-            )
 
     written: list[Path] = []
-    for rel, content in sorted(files.items()):
-        dest = report.root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with replacing_file(dest, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        written.append(dest)
-
     registered_path: Path | None = None
-    if reg is not None:
-        from ..yaml_loader import load_yaml
 
-        existing_text = reg.read_text(encoding="utf-8")
+    with _lock_for(reg) if reg is not None else contextlib.nullcontext():
+        collisions = [rel for rel in sorted(files) if (report.root / rel).exists()]
+        if collisions and not force:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file(s): {', '.join(collisions)}. "
+                "Pass --force to overwrite."
+            )
+
+        existing_text = ""
         existing_files: set[Path] = set()
-        try:
-            parsed_reg = load_yaml(reg)
-            if isinstance(parsed_reg, dict) and isinstance(parsed_reg.get("designs"), list):
-                for item in parsed_reg["designs"]:
-                    if isinstance(item, dict) and isinstance(item.get("file"), str):
-                        existing_files.add((reg.parent / item["file"]).resolve())
-                    elif isinstance(item, str):
-                        existing_files.add((reg.parent / item).resolve())
-        except Exception:
-            pass
+        existing_names_to_file: dict[str, Path | None] = {}
 
-        additions: list[str] = []
-        ready_targets: list[tuple[str, Path]] = []
-        for cand in report.candidates:
-            if cand.incomplete:
-                continue
-            cand_abs = (report.root / cand.design_file).resolve()
-            ready_targets.append((cand.name, cand_abs))
-            if cand_abs not in existing_files:
-                rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
-                additions.append(f"  - {{file: {_yaml_str(rel_to_proj)}}}")
-        if additions:
-            updated = _insert_into_designs_section(existing_text, additions)
-            with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
-                fh.write(updated)
-        if ready_targets:
-            registered_path = reg
+        if reg is not None:
+            from ..yaml_loader import load_yaml
+
+            if not reg.exists():
+                raise FileNotFoundError(f"Project file {reg} does not exist.")
+            if not reg.is_file():
+                raise OSError(f"Project path {reg} is not a file.")
+            planned_targets = {(report.root / rel).resolve() for rel in files}
+            if reg in planned_targets:
+                raise FileExistsError(
+                    f"Generated design file {reg} would overwrite `--register-in` project file."
+                )
+
+            try:
+                existing_text = reg.read_text(encoding="utf-8")
+                parsed_reg = load_yaml(reg)
+            except (OSError, yaml.YAMLError) as exc:
+                raise OSError(f"Failed to parse project file {reg}: {exc}") from exc
+
+            if parsed_reg is not None:
+                if not isinstance(parsed_reg, dict):
+                    raise OSError(
+                        f"Invalid project file {reg}: top-level YAML document must be a mapping."
+                    )
+                raw_designs = parsed_reg.get("designs")
+                if raw_designs is not None and not isinstance(raw_designs, list):
+                    raise OSError(f"Invalid project file {reg}: `designs` must be a list.")
+                for entry in raw_designs or ():
+                    if isinstance(entry, dict) and isinstance(entry.get("file"), str):
+                        p = (reg.parent / entry["file"]).resolve()
+                        existing_files.add(p)
+                        dname: str | None = (
+                            entry["name"]
+                            if isinstance(entry.get("name"), str) and entry["name"]
+                            else None
+                        )
+                        if not dname and p.is_file():
+                            try:
+                                loaded = load_yaml(p)
+                            except (OSError, yaml.YAMLError):
+                                loaded = None
+                            if (
+                                isinstance(loaded, dict)
+                                and isinstance(loaded.get("name"), str)
+                                and loaded["name"]
+                            ):
+                                dname = loaded["name"]
+                        existing_names_to_file[dname or p.stem] = p
+                    elif isinstance(entry, dict) and entry.get("name") is not None:
+                        existing_names_to_file[str(entry["name"])] = None
+                    elif isinstance(entry, str):
+                        p = (reg.parent / entry).resolve()
+                        existing_files.add(p)
+                        str_dname: str | None = None
+                        if p.is_file():
+                            try:
+                                loaded = load_yaml(p)
+                            except (OSError, yaml.YAMLError):
+                                loaded = None
+                            if (
+                                isinstance(loaded, dict)
+                                and isinstance(loaded.get("name"), str)
+                                and loaded["name"]
+                            ):
+                                str_dname = loaded["name"]
+                        existing_names_to_file[str_dname or p.stem] = p
+
+            for cand in report.candidates:
+                if cand.incomplete:
+                    continue
+                cand_abs = (report.root / cand.design_file).resolve()
+                if (
+                    cand.name in existing_names_to_file
+                    and existing_names_to_file[cand.name] != cand_abs
+                ):
+                    raise FileExistsError(
+                        f"Project {reg} already declares a design named {cand.name!r}."
+                    )
+
+        for rel, content in sorted(files.items()):
+            dest = report.root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with replacing_file(dest, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            written.append(dest)
+
+        if reg is not None:
+            additions: list[str] = []
+            ready_targets: list[tuple[str, Path]] = []
+            for cand in report.candidates:
+                if cand.incomplete:
+                    continue
+                cand_abs = (report.root / cand.design_file).resolve()
+                ready_targets.append((cand.name, cand_abs))
+                if cand_abs not in existing_files:
+                    rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
+                    additions.append(f"  - {{file: {_yaml_str(rel_to_proj)}}}")
+            if additions:
+                updated = _insert_into_designs_section(existing_text, additions)
+                with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
+                    fh.write(updated)
+            if ready_targets:
+                registered_path = reg
 
     # Validate generated files using Xeda's own loaders, including building every complete design.
     val_errors: list[str] = []

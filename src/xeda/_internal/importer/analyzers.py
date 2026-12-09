@@ -115,6 +115,10 @@ _CPP_DIRECTIVE_RE = re.compile(
     r"^[ \t]*#[ \t]*(ifdef|ifndef|if|elif|else|endif)\b([^\n]*)$", re.MULTILINE
 )
 _CPP_IDENT_RE = re.compile(r"\b(?:defined\s*\(\s*)?([A-Z][A-Z0-9_]{1,})\b")
+_CPP_SINGLE_IFDEF_RE = re.compile(r"\s*[A-Z][A-Z0-9_]+\s*")
+_CPP_SINGLE_IF_RE = re.compile(
+    r"\s*(?:defined\s*(?:\(\s*[A-Z][A-Z0-9_]+\s*\)|[A-Z][A-Z0-9_]+)|[A-Z][A-Z0-9_]+)\s*"
+)
 _BVI_RE = re.compile(r'import\s+"BVI"')
 _BDPI_RE = re.compile(r'import\s+"BDPI"')
 
@@ -196,17 +200,24 @@ def _parse_bluespec_file(path: Path) -> _BsFileInfo:
     for m in _CPP_DIRECTIVE_RE.finditer(raw):
         has_cpp = True
         kw, expr = m.group(1), m.group(2)
-        idents = [ident for ident in _CPP_IDENT_RE.findall(expr) if ident not in ("BSV", "BLUESIM")]
+        expr_clean = re.sub(r"/\*.*?(?:\*/|$)", " ", expr)
+        expr_clean = re.sub(r"//.*", "", expr_clean)
+        idents = [
+            ident for ident in _CPP_IDENT_RE.findall(expr_clean) if ident not in ("BSV", "BLUESIM")
+        ]
         for ident in idents:
             if ident not in cpp_macros:
                 cpp_macros.append(ident)
-        is_positive_single = (
-            len(idents) == 1
-            and "!" not in expr
-            and "&&" not in expr
-            and "||" not in expr
-            and "==" not in expr
-        )
+        if kw == "ifdef":
+            is_positive_single = (
+                len(idents) == 1 and _CPP_SINGLE_IFDEF_RE.fullmatch(expr_clean) is not None
+            )
+        elif kw in ("if", "elif"):
+            is_positive_single = (
+                len(idents) == 1 and _CPP_SINGLE_IF_RE.fullmatch(expr_clean) is not None
+            )
+        else:
+            is_positive_single = False
         if kw in ("ifdef", "if"):
             cond_stack.append([idents[0]] if is_positive_single else None)
         elif kw == "ifndef":
@@ -482,7 +493,8 @@ def analyze_bluespec(
         lang = "bh"
 
     incomplete = bool(
-        unresolved and any(u.kind in ("make_var", "package", "include") for u in unresolved)
+        unresolved
+        and any(u.kind in ("make_var", "make_cond", "package", "include") for u in unresolved)
     )
     if incomplete:
         warnings.append(
@@ -521,8 +533,8 @@ _SV_MOD_RE = re.compile(
 )
 _SV_INST_RE = re.compile(
     r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b"
-    r"(?:[ \t]*#\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\))*\)\s*|\s+)"
-    r"([A-Za-z_][A-Za-z0-9_]*)\b[ \t]*\(",
+    r"(?:\s*#\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\))*\)\s*|\s+)"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b\s*\(",
     re.MULTILINE,
 )
 _SV_KEYWORDS = frozenset(
@@ -726,12 +738,12 @@ def analyze_verilog(
         _scan_sv_file(f)
 
     # Iteratively resolve instantiated modules from `-y` library directories, scanning newly
-    # added files for transitive dependencies; record any still-missing modules.
+    # added files for transitive dependencies; record any still-missing modules after fixed point.
     if filelist and filelist.libdirs:
-        reported_missing: set[str] = set()
+        probed_missing: set[str] = set()
         while True:
             missing_mods = sorted(
-                m for m in instantiated if m not in mod_to_file and m not in reported_missing
+                m for m in instantiated if m not in mod_to_file and m not in probed_missing
             )
             if not missing_mods:
                 break
@@ -753,16 +765,17 @@ def analyze_verilog(
                     _scan_sv_file(resolved_lib)
                     made_progress = True
                 else:
-                    reported_missing.add(mod_name)
-                    unresolved.append(
-                        UnresolvedItem(
-                            kind="libdir",
-                            name=mod_name,
-                            reason=f"Module `{mod_name}` not found in local files or `-y` library directories.",
-                        )
-                    )
+                    probed_missing.add(mod_name)
             if not made_progress:
                 break
+        for mod_name in sorted(m for m in instantiated if m not in mod_to_file):
+            unresolved.append(
+                UnresolvedItem(
+                    kind="libdir",
+                    name=mod_name,
+                    reason=f"Module `{mod_name}` not found in local files or `-y` library directories.",
+                )
+            )
 
     slang_tops = _try_slang_tops(ordered_files, root)
     top_candidates = [

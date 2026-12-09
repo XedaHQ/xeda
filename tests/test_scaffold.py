@@ -7,6 +7,7 @@ import os
 import shutil
 from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -193,8 +194,53 @@ def test_with_skill_dry_run_and_atomic_collision_check(tmp_path: Path) -> None:
     skill_md.parent.mkdir(parents=True)
     skill_md.write_text("existing\n", encoding="utf-8")
     blocked = runner.invoke(cli, ["init", str(collide_dir), "--with-skill"])
-    assert blocked.exit_code != 0
+    assert blocked.exit_code == 1
+    assert "Refusing to overwrite existing skill directory" in blocked.output
     assert not (collide_dir / "collide_skill.yaml").exists()
+
+
+def test_with_skill_rejects_symlinks_and_non_dir_ancestors_and_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+
+    dangling_dir = tmp_path / "dangling_skill"
+    (dangling_dir / ".claude" / "skills").mkdir(parents=True)
+    (dangling_dir / ".claude" / "skills" / "xeda").symlink_to(tmp_path / "nowhere")
+    res_dangling = runner.invoke(cli, ["init", str(dangling_dir), "--with-skill"])
+    assert res_dangling.exit_code == 1
+    assert "symlink" in res_dangling.output
+    assert not (dangling_dir / "dangling_skill.yaml").exists()
+
+    nondir_dir = tmp_path / "file_dot_claude"
+    nondir_dir.mkdir()
+    (nondir_dir / ".claude").write_text("not a directory\n", encoding="utf-8")
+    res_nondir = runner.invoke(cli, ["init", str(nondir_dir), "--with-skill"])
+    assert res_nondir.exit_code == 1
+    assert "not a directory" in res_nondir.output
+    assert not (nondir_dir / "file_dot_claude.yaml").exists()
+
+    outside = tmp_path / "outside_skill.md"
+    outside.write_text("keep untouched\n", encoding="utf-8")
+    force_sym_dir = tmp_path / "force_sym"
+    (force_sym_dir / ".claude" / "skills" / "xeda").mkdir(parents=True)
+    (force_sym_dir / ".claude" / "skills" / "xeda" / "SKILL.md").symlink_to(outside)
+    res_force_sym = runner.invoke(cli, ["init", str(force_sym_dir), "--with-skill", "--force"])
+    assert res_force_sym.exit_code == 1
+    assert "Refusing to overwrite symlink" in res_force_sym.output
+    assert outside.read_text(encoding="utf-8") == "keep untouched\n"
+    assert (force_sym_dir / ".claude" / "skills" / "xeda" / "SKILL.md").is_symlink()
+    assert not (force_sym_dir / "force_sym.yaml").exists()
+
+    def _boom_install_skill(_dest: Path, force: bool = False) -> list[Path]:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr("xeda._internal.agent_skill.install_skill", _boom_install_skill)
+    rollback_dir = tmp_path / "rollback_proj"
+    res_rb = runner.invoke(cli, ["new", str(rollback_dir), "--with-skill", "--json"])
+    assert res_rb.exit_code == 1
+    assert json.loads(res_rb.output)["error"]["code"] == "io_error"
+    assert not rollback_dir.exists()
 
 
 def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> None:
@@ -209,8 +255,19 @@ def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> N
 
     kw_sv = plan_scaffold(tmp_path / "module", lang="verilog")
     assert kw_sv.name == "design_module"
+    assert plan_scaffold(tmp_path / "bind", lang="sv").name == "design_bind"
     vhdl_dbl = plan_scaffold(tmp_path / "a__b", lang="vhdl")
     assert vhdl_dbl.name == "a_b"
+
+    clk_underscore = plan_scaffold(tmp_path / "clk_us", lang="sv", clock="_clk:10ns")
+    assert "_clk" in clk_underscore.files["rtl/clk_us.sv"]
+    clk_upper_rst = plan_scaffold(tmp_path / "clk_upper", lang="sv", clock="RST:10ns")
+    assert "RST," in clk_upper_rst.files["rtl/clk_upper.sv"]
+
+    with pytest.raises(click.ClickException, match="collides"):
+        plan_scaffold(tmp_path / "clk_width", lang="sv", clock="WIDTH:10ns")
+    with pytest.raises(click.ClickException, match="reserved SV keyword"):
+        plan_scaffold(tmp_path / "clk_bind", lang="sv", clock="bind:10ns")
 
 
 @pytest.mark.real_tool

@@ -126,10 +126,15 @@ def add_import_command(
                 click.echo(f"Error: {msg}", err=True)
             sys.exit(2)
 
-        if probe_make:
-            from .makefile_probe import PROBE_WARNING
+        warned = False
 
-            click.echo(f"WARNING: {PROBE_WARNING}", err=True)
+        def _on_probe_start() -> None:
+            nonlocal warned
+            if not warned:
+                from .makefile_probe import PROBE_WARNING
+
+                warned = True
+                click.echo(f"WARNING: {PROBE_WARNING}", err=True)
 
         try:
             target = path if path is not None else Path.cwd()
@@ -140,6 +145,7 @@ def add_import_command(
                 name=name,
                 probe_make=probe_make,
                 make_targets=make_targets,
+                on_probe_start=_on_probe_start if probe_make else None,
             )
         except OSError as exc:
             if json_flag:
@@ -187,7 +193,7 @@ def add_import_command(
         from .makefile_probe import PROBE_WARNING
 
         for w in report.warnings:
-            if probe_make and w == PROBE_WARNING:
+            if warned and w == PROBE_WARNING:
                 continue
             click.echo(f"WARNING: {w}", err=True)
 

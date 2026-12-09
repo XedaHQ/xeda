@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,10 +38,48 @@ __all__ = [
 LINT_TOOLS = ("bsc", "verilator", "slang", "nvc", "ghdl")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SV_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_BH_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|\{-(?!#)[\s\S]*?-\}')
 
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
+
+
+def _sv_declares_module(sources: Sequence[Path], top: str) -> bool:
+    """Return True when any file in `sources` declares module `top` outside comments and strings."""
+    pat = re.compile(rf"\b(?:module|macromodule)\s+(?:automatic\s+|static\s+)?{re.escape(top)}\b")
+    for src in sources:
+        try:
+            text = src.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if pat.search(_SV_COMMENT_OR_STR_RE.sub(" ", text)):
+            return True
+    return False
+
+
+def _bsc_declares_module(sources: Sequence[Any], top: str) -> bool:
+    """Return True when any Bluespec source in `sources` declares top module `top`."""
+    bsv_pat = re.compile(rf"\bmodule\s+(?:\[[^\]]*\]\s+)?{re.escape(top)}\b")
+    bh_pat = re.compile(
+        rf"(?:\{{-#\s*verilog\s+{re.escape(top)}\b|^\s*{re.escape(top)}\b\s*(?:::|=|\w))",
+        re.MULTILINE,
+    )
+    for src in sources:
+        src_file = getattr(src, "file", None)
+        if src_file is None:
+            continue
+        try:
+            text = src_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if src_file.suffix == ".bs":
+            if bh_pat.search(_BH_COMMENT_OR_STR_RE.sub(" ", text)):
+                return True
+        elif bsv_pat.search(_SV_COMMENT_OR_STR_RE.sub(" ", text)):
+            return True
+    return False
 
 
 def _caller_path(
@@ -597,11 +635,17 @@ def _lint_bsc(
         macros.update(design.tb.defines)
         macros.update(design.tb.parameters)
 
-    top_mod: str | None
+    raw_top: str | None
     if include_tb and design.tb.top:
-        top_mod = design.tb.top[0]
+        raw_top = design.tb.top[0]
     else:
-        top_mod = design.rtl.top
+        raw_top = design.rtl.top
+    multi_lang = len(_design_language_set(design, include_tb=include_tb)) > 1
+    top_mod = (
+        raw_top
+        if (raw_top and (not multi_lang or _bsc_declares_module(sources, raw_top)))
+        else None
+    )
 
     with tempfile.TemporaryDirectory(prefix="xeda-lint-bsc-") as tmp:
         tmp_path = Path(tmp)
@@ -893,7 +937,11 @@ def _lint_verilator(
     if not (werror or cfg.get("warnings_fatal", False)):
         cmd.append("-Wno-fatal")
     linting_tb_top = bool(include_tb and design.tb.top)
-    top = design.tb.top[0] if linting_tb_top else design.rtl.top
+    raw_top = design.tb.top[0] if linting_tb_top else design.rtl.top
+    multi_lang = len(_design_language_set(design, include_tb=include_tb)) > 1
+    top = (
+        raw_top if (raw_top and (not multi_lang or _sv_declares_module(sources, raw_top))) else None
+    )
     if top:
         cmd += ["--top-module", top]
     for inc in _sv_include_dirs(design, cfg, include_tb=include_tb):
@@ -903,14 +951,14 @@ def _lint_verilator(
         defines.update(design.tb.defines)
     for key, val in defines.items():
         cmd.append(f"-D{key}" if val is None else f"-D{key}={val}")
-    if top == design.rtl.top:
+    if top is not None and top == design.rtl.top:
         params: dict[str, Any] = (
             {**design.rtl.parameters, **design.tb.parameters}
             if include_tb
             else dict(design.rtl.parameters)
         )
     else:
-        params = dict(design.tb.parameters) if include_tb else {}
+        params = dict(design.tb.parameters) if (include_tb and top is not None) else {}
     for key, val in params.items():
         cmd.append(f"-G{key}={val}")
     cmd.extend(str(s) for s in sources)
@@ -1015,7 +1063,11 @@ def _lint_slang(
     cfg = _flow_table(design, "verilator", local=local)
     cmd = [exe, "--color-diagnostics=false"]
     linting_tb_top = bool(include_tb and design.tb.top)
-    top = design.tb.top[0] if linting_tb_top else design.rtl.top
+    raw_top = design.tb.top[0] if linting_tb_top else design.rtl.top
+    multi_lang = len(_design_language_set(design, include_tb=include_tb)) > 1
+    top = (
+        raw_top if (raw_top and (not multi_lang or _sv_declares_module(sources, raw_top))) else None
+    )
     if top:
         cmd += ["--top", top]
     for inc in _sv_include_dirs(design, cfg, include_tb=include_tb):
@@ -1025,14 +1077,14 @@ def _lint_slang(
         defines.update(design.tb.defines)
     for key, val in defines.items():
         cmd += ["-D", str(key) if val is None else f"{key}={val}"]
-    if top == design.rtl.top:
+    if top is not None and top == design.rtl.top:
         params: dict[str, Any] = (
             {**design.rtl.parameters, **design.tb.parameters}
             if include_tb
             else dict(design.rtl.parameters)
         )
     else:
-        params = dict(design.tb.parameters) if include_tb else {}
+        params = dict(design.tb.parameters) if (include_tb and top is not None) else {}
     for key, val in params.items():
         cmd += ["-G", f"{key}={val}"]
     cmd.extend(str(s) for s in sources)

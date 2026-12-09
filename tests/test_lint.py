@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
+from xeda import Design
 from xeda._internal.cli import cli
 from xeda._internal.lint.adapters import (
+    lint_design,
     parse_bsc_diagnostics,
     parse_ghdl_diagnostics,
     parse_nvc_diagnostics,
     parse_slang_diagnostics,
     parse_verilator_diagnostics,
 )
+from xeda._internal.lint.types import Diagnostic, LintResult
 from xeda._internal.project_cli import format_diagnostic_line
 
 pytestmark = pytest.mark.python_compat
@@ -136,6 +141,139 @@ def test_lint_empty_project_and_nvc_vhdl87_refused(tmp_path: Path) -> None:
     assert res87.exit_code != 0
     doc87 = json.loads(res87.stdout)
     assert "VHDL-1987" in doc87["results"][0]["error"]
+
+
+def test_lint_cli_prints_unparsed_output_on_failure_with_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sv = tmp_path / "top.sv"
+    sv.write_text("module top; endmodule\n", encoding="utf-8")
+    des = tmp_path / "top.yaml"
+    des.write_text("name: top\nrtl:\n  sources: [top.sv]\n  top: top\n", encoding="utf-8")
+
+    fake_result = LintResult(
+        design_name="top",
+        target=None,
+        tool="verilator",
+        outcome="failed",
+        diagnostics=(
+            Diagnostic(
+                path="top.sv",
+                line=1,
+                column=8,
+                severity="error",
+                code="SYNTAX",
+                message="unexpected token",
+                tool="verilator",
+            ),
+        ),
+        elapsed_s=0.01,
+        error=None,
+        unparsed_output="internal fatal detail line",
+    )
+    monkeypatch.setattr("xeda._internal.lint.adapters.lint_design", lambda *a, **kw: fake_result)
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["lint", str(des)])
+    assert res.exit_code == 1
+    assert "top.sv:1:8: error [SYNTAX]: unexpected token" in res.output
+    assert "internal fatal detail line" in res.output
+
+
+def test_unset_top_does_not_pass_parameters_and_multilang_auto_scopes_top(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rtl_sv = tmp_path / "dut.sv"
+    rtl_sv.write_text("module dut #(parameter int WIDTH = 8) (); endmodule\n", encoding="utf-8")
+    tb_sv = tmp_path / "tb_dut.sv"
+    tb_sv.write_text("module tb_dut; dut u(); endmodule\n", encoding="utf-8")
+    des_no_top = Design(
+        name="no_top",
+        root=tmp_path,
+        rtl={"sources": [str(rtl_sv)], "parameters": {"WIDTH": 16}},
+        tb={"sources": [str(tb_sv)], "parameters": {"TB_PARAM": 4}},
+    )
+    assert des_no_top.rtl.top is None
+    assert des_no_top.tb.top == ()
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_which(prog: str, _env: Any) -> str | None:
+        if prog in ("verilator", "slang", "bsc"):
+            return f"/fake/bin/{prog}"
+        return None
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("xeda._internal.lint.adapters._tool_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr("xeda._internal.lint.adapters._which", _fake_which)
+    monkeypatch.setattr("xeda._internal.lint.adapters.subprocess.run", _fake_run)
+
+    for tool_name in ("verilator", "slang"):
+        recorded_cmds.clear()
+        res_rtl = lint_design(des_no_top, tool=tool_name, include_tb=False, cwd=tmp_path)
+        assert res_rtl.outcome == "passed"
+        assert len(recorded_cmds) == 1
+        assert not any(arg.startswith("-G") or arg == "-G" for arg in recorded_cmds[0])
+
+        recorded_cmds.clear()
+        res_tb = lint_design(des_no_top, tool=tool_name, include_tb=True, cwd=tmp_path)
+        assert res_tb.outcome == "passed"
+        assert len(recorded_cmds) == 1
+        assert not any(arg.startswith("-G") or arg == "-G" for arg in recorded_cmds[0])
+
+    bsv_file = tmp_path / "MulUnit.bsv"
+    bsv_file.write_text(
+        "package MulUnit;\n"
+        'import "BVI" pipe_mul = module mkPipeMul(Empty); endmodule\n'
+        "(* synthesize *)\n"
+        "module mkMulUnit(Empty);\n"
+        "endmodule\n"
+        "endpackage\n",
+        encoding="utf-8",
+    )
+    ver_file = tmp_path / "pipe_mul.v"
+    ver_file.write_text(
+        "module pipe_mul #(parameter WIDTH = 16) (); endmodule\n",
+        encoding="utf-8",
+    )
+    mixed_bsv_top = Design(
+        name="mixed_bsv_top",
+        root=tmp_path,
+        rtl={
+            "sources": [str(ver_file), str(bsv_file)],
+            "top": "mkMulUnit",
+            "parameters": {"WIDTH": 32},
+        },
+    )
+    recorded_cmds.clear()
+    mixed_res = lint_design(mixed_bsv_top, tool="auto", include_tb=False, cwd=tmp_path)
+    assert mixed_res.outcome == "passed"
+    assert mixed_res.tool == "bsc+verilator"
+    assert len(recorded_cmds) == 2
+    bsc_cmd, ver_cmd = recorded_cmds
+    assert "-g" in bsc_cmd and bsc_cmd[bsc_cmd.index("-g") + 1] == "mkMulUnit"
+    assert "--top-module" not in ver_cmd
+    assert not any(arg.startswith("-G") for arg in ver_cmd)
+
+    mixed_ver_top = Design(
+        name="mixed_ver_top",
+        root=tmp_path,
+        rtl={
+            "sources": [str(ver_file), str(bsv_file)],
+            "top": "pipe_mul",
+            "parameters": {"WIDTH": 32},
+        },
+    )
+    recorded_cmds.clear()
+    mixed_ver_res = lint_design(mixed_ver_top, tool="auto", include_tb=False, cwd=tmp_path)
+    assert mixed_ver_res.outcome == "passed"
+    bsc_cmd2, ver_cmd2 = recorded_cmds
+    assert "-g" not in bsc_cmd2
+    assert "--top-module" in ver_cmd2 and ver_cmd2[ver_cmd2.index("--top-module") + 1] == "pipe_mul"
+    assert "-GWIDTH=32" in ver_cmd2
 
 
 @pytest.mark.real_tool

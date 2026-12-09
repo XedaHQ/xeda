@@ -355,3 +355,86 @@ def test_root_makefile_with_src_and_independent_bsv_ifdefs(tmp_path: Path) -> No
     assert len(rep.candidates) == 1
     assert rep.candidates[0].targets == {}
     assert rep.candidates[0].rtl_defines == {"STAGE1": True}
+
+
+def test_review_edge_cases_discovery_filelists_make_and_register(tmp_path: Path) -> None:
+    # 1. Root Makefile + direct top.sv + models/leaf.sv stays unified; multiline SV inst + `-y` secondary module.
+    root_proj = tmp_path / "root_with_models"
+    (root_proj / "models").mkdir(parents=True)
+    (root_proj / "Makefile").write_text("TOPMODULE = top\n", encoding="utf-8")
+    (root_proj / "models" / "zeta.sv").write_text(
+        "module zeta(input logic clk); endmodule\nmodule alpha(input logic clk); endmodule\n",
+        encoding="utf-8",
+    )
+    (root_proj / "top.sv").write_text(
+        "module top(input logic clk);\n"
+        "  alpha\n"
+        "    u_a\n"
+        "    (.clk(clk));\n"
+        "  zeta\n"
+        "    #(.W(1)) u_z\n"
+        "    (.clk(clk));\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    # Diamond filelist with apostrophe in `#` comment before `/* ... */` block comment.
+    (root_proj / "common.f").write_text(
+        "# don't break block comments\n/* skipped_missing.sv */\n+define+D=1\n",
+        encoding="utf-8",
+    )
+    (root_proj / "b.f").write_text("-f common.f\n+define+D=2\n-f common.f\n", encoding="utf-8")
+    (root_proj / "files.f").write_text("-y models\n-f b.f\ntop.sv\n", encoding="utf-8")
+
+    rep1 = analyze_path(root_proj)
+    assert len(rep1.candidates) == 1
+    c1 = rep1.candidates[0]
+    assert not c1.incomplete, c1.unresolved
+    assert c1.rtl_top == "top"
+    assert c1.rtl_defines["D"] == "1"
+
+    # 2. Bluespec `#if WIDTH > 3` is not turned into boolean variant targets.
+    bsv_dir = tmp_path / "bsv_num"
+    bsv_dir.mkdir()
+    (bsv_dir / "Top.bsv").write_text(
+        "package Top;\n"
+        "#if WIDTH > 3\n"
+        "typedef 4 W;\n"
+        "#elif HEIGHT > 1\n"
+        "typedef 2 W;\n"
+        "#endif\n"
+        "(* synthesize *)\n"
+        "module mkTop (Empty);\n"
+        "endmodule\n"
+        "endpackage\n",
+        encoding="utf-8",
+    )
+    rep_bsv = analyze_path(bsv_dir)
+    assert rep_bsv.candidates[0].targets == {}
+    # `--probe-make` without Makefile emits no stderr warning.
+    runner = CliRunner()
+    no_mk = runner.invoke(cli, ["import", str(bsv_dir), "--probe-make", "--dry-run", "--json"])
+    assert no_mk.exit_code == 0
+    assert no_mk.stderr == ""
+
+    # 3. Makefile recursive variable cycle is marked unresolved, and dead `ifeq` branch emits no `make_cond`.
+    mk_cyc = tmp_path / "mk_cyc"
+    mk_cyc.mkdir()
+    (mk_cyc / "Makefile").write_text(
+        "A = $(B)\nB = $(A)\nTOPFILE = $(A)\n"
+        "FLAG := yes\nifeq ($(FLAG),yes)\nX := 1\nelse ifeq ($(shell uname),Linux)\nX := 2\nendif\n",
+        encoding="utf-8",
+    )
+    minfo = parse_makefile_static(mk_cyc / "Makefile", env={})
+    assert minfo.variables["A"].known is False
+    assert not any(u.kind == "make_cond" for u in minfo.unresolved)
+
+    # 4. `--register-in` rejects duplicate design names before writing files.
+    existing_proj = tmp_path / "xedaproject.yaml"
+    existing_proj.write_text(
+        'designs:\n  - {name: "bsv_num", rtl: {sources: []}}\n', encoding="utf-8"
+    )
+    dup = runner.invoke(
+        cli, ["import", str(bsv_dir), "--register-in", str(existing_proj), "--json"]
+    )
+    assert dup.exit_code == 1
+    assert not (bsv_dir / "bsv_num.yaml").exists()

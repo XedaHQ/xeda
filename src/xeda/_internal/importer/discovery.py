@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .analyzers import (
     _sanitize_design_name,
@@ -44,6 +44,23 @@ _HDL_EXTS = frozenset({".sv", ".v", ".vhd", ".vhdl", ".bsv", ".bs"})
 _FILELIST_EXTS = frozenset({".f", ".flist", ".vc"})
 _MAKEFILE_NAMES = ("Makefile", "GNUmakefile", "makefile")
 _COCOTB_IMPORT_RE = re.compile(r"^\s*(?:import\s+cocotb\b|from\s+cocotb\b)", re.MULTILINE)
+_SHARED_LIB_DIRS = ("resources", "common", "lib", "libs", "shared", "include")
+_INTERNAL_OR_SHARED_DIRS = (
+    "src",
+    "rtl",
+    "tb",
+    "test",
+    "tests",
+    "sim",
+    "hdl",
+    "inc",
+    "resources",
+    "common",
+    "lib",
+    "libs",
+    "shared",
+    "include",
+)
 
 
 def _should_skip_dir(name: str) -> bool:
@@ -64,15 +81,20 @@ def _find_makefile(directory: Path) -> Path | None:
     return None
 
 
-def _collect_local_files(directory: Path) -> tuple[list[Path], list[Path], list[Path]]:
+def _collect_local_files(
+    directory: Path, *, exclude_dirs: Sequence[Path] = ()
+) -> tuple[list[Path], list[Path], list[Path]]:
     """Collect HDL files, filelists, and cocotb Python files inside `directory`."""
     hdl: list[Path] = []
     filelists: list[Path] = []
     cocotb_py: list[Path] = []
+    excluded = {p.resolve() for p in exclude_dirs}
 
     for cur_root, dirnames, filenames in os.walk(directory):
-        dirnames[:] = sorted(d for d in dirnames if not _should_skip_dir(d))
         cur = Path(cur_root)
+        dirnames[:] = sorted(
+            d for d in dirnames if not _should_skip_dir(d) and (cur / d).resolve() not in excluded
+        )
         for fname in sorted(filenames):
             p = cur / fname
             suf = p.suffix.lower()
@@ -99,19 +121,43 @@ def _discover_design_dirs(
     if not project_mode:
         return [root], []
 
+    resolved_root = root.resolve()
     candidates: list[Path] = []
     skipped: list[tuple[str, str]] = []
+
+    def _is_contained_dir(d: Path) -> bool:
+        return d.is_dir() and not d.is_symlink() and d.resolve().is_relative_to(resolved_root)
+
+    def _child_has_independent_layout(child: Path) -> bool:
+        if not _is_contained_dir(child):
+            return False
+        if _find_makefile(child) is not None:
+            return True
+        return any(
+            _is_contained_dir(child / sub)
+            and any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in (child / sub).iterdir())
+            for sub in ("src", "rtl", "tb")
+        )
+
+    def _child_has_direct_design(child: Path) -> bool:
+        if not _is_contained_dir(child):
+            return False
+        return child.name.lower() not in _INTERNAL_OR_SHARED_DIRS and any(
+            f.is_file() and f.suffix.lower() in _HDL_EXTS for f in child.iterdir()
+        )
 
     def _walk(cur: Path, depth: int) -> None:
         if depth > 4:
             return
-        sub_dirs = sorted(d for d in cur.iterdir() if d.is_dir() and not _should_skip_dir(d.name))
-        # If `cur` has its own Makefile or `src/`/`rtl/`/`tb/` HDL layout, treat it as a design
-        # unit (including `root` itself when a single-design repo is imported with `--project`).
+        sub_dirs = sorted(
+            d for d in cur.iterdir() if _is_contained_dir(d) and not _should_skip_dir(d.name)
+        )
+        # Treat `cur` as a design unit when it has its own Makefile, `src/`/`rtl/`/`tb/` HDL
+        # layout, or direct HDL files without independent child designs.
         has_make = _find_makefile(cur) is not None
         direct_hdl = any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in cur.iterdir())
         src_hdl = any(
-            (cur / sub).is_dir()
+            _is_contained_dir(cur / sub)
             and any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in (cur / sub).iterdir())
             for sub in ("src", "rtl", "tb")
         )
@@ -119,9 +165,9 @@ def _discover_design_dirs(
             if has_make or src_hdl:
                 candidates.append(cur)
                 return
-            if direct_hdl and not sub_dirs:
+            if direct_hdl:
                 # Skip shared helper libraries without a Makefile or top module (like `Resources/`).
-                if cur.name.lower() in ("resources", "common", "lib", "libs", "shared", "include"):
+                if cur.name.lower() in _SHARED_LIB_DIRS:
                     skipped.append(
                         (
                             Path(os.path.relpath(cur, root)).as_posix(),
@@ -129,43 +175,22 @@ def _discover_design_dirs(
                         )
                     )
                     return
-                candidates.append(cur)
-                return
-        elif has_make or src_hdl:
-            # Only treat `root` as a single design when no child subdirs have their own design
-            # layout (Makefile, `src/`/`rtl/`/`tb/` HDL, or direct HDL files).
-            def _child_has_design(child: Path) -> bool:
-                if _find_makefile(child) is not None:
-                    return True
-                if any(
-                    (child / sub).is_dir()
-                    and any(
-                        f.is_file() and f.suffix.lower() in _HDL_EXTS
-                        for f in (child / sub).iterdir()
-                    )
-                    for sub in ("src", "rtl", "tb")
+                if not any(
+                    _child_has_independent_layout(d) or _child_has_direct_design(d)
+                    for d in sub_dirs
                 ):
-                    return True
-                if child.name.lower() not in (
-                    "src",
-                    "rtl",
-                    "tb",
-                    "test",
-                    "tests",
-                    "sim",
-                    "hdl",
-                    "inc",
-                    "resources",
-                    "common",
-                    "lib",
-                    "libs",
-                    "shared",
-                    "include",
-                ) and any(f.is_file() and f.suffix.lower() in _HDL_EXTS for f in child.iterdir()):
-                    return True
-                return False
-
-            if not any(_child_has_design(d) for d in sub_dirs):
+                    candidates.append(cur)
+                    return
+        elif has_make or src_hdl or direct_hdl:
+            if direct_hdl or src_hdl:
+                candidates.append(cur)
+                for d in sub_dirs:
+                    if _child_has_independent_layout(d):
+                        _walk(d, depth + 1)
+                return
+            if not any(
+                _child_has_independent_layout(d) or _child_has_direct_design(d) for d in sub_dirs
+            ):
                 candidates.append(cur)
                 return
         for d in sub_dirs:
@@ -182,17 +207,28 @@ def _merge_filelists(
 ) -> FilelistInfo | None:
     if not paths:
         return None
-    # Pre-scan to find filelists included via `-f` / `-F` by sibling filelists so nested `-F`
-    # files are not reparsed against `base_dir`.
-    nested: set[Path] = set()
-    for p in paths:
-        probe_sub = parse_filelist(p, base_dir=base_dir, env=env)
-        nested.update(probe_sub.included_filelists)
-    top_paths = [p for p in paths if p.resolve() not in nested] or list(paths)
+    # Traverse filelists shallowest-first so outer filelists parse nested `-F` includes against
+    # their own parent directories before those nested files could be parsed against `base_dir`.
+    sorted_paths = sorted(paths, key=lambda p: (len(p.resolve().parts), str(p)))
+    reached_nested: set[Path] = set()
+    cache: dict[tuple[Path, Path], FilelistInfo] = {}
+    parsed_roots: list[tuple[Path, FilelistInfo]] = []
+    for p in sorted_paths:
+        rp = p.resolve()
+        if rp in reached_nested:
+            continue
+        sub = parse_filelist(rp, base_dir=base_dir, env=env, _cache=cache)
+        reached_nested.update(sub.included_filelists)
+        parsed_roots.append((rp, sub))
 
+    surviving = [sub for rp, sub in parsed_roots if rp not in reached_nested] or [
+        sub for _, sub in parsed_roots
+    ]
     merged = FilelistInfo()
-    for p in top_paths:
-        sub = parse_filelist(p, base_dir=base_dir, env=env)
+    for sub in surviving:
+        for nf in sub.included_filelists:
+            if nf not in merged.included_filelists:
+                merged.included_filelists.append(nf)
         for f in sub.files:
             if f not in merged.files:
                 merged.files.append(f)
@@ -203,8 +239,12 @@ def _merge_filelists(
             if d not in merged.libdirs:
                 merged.libdirs.append(d)
         merged.defines.update(sub.defines)
-        merged.provenance.extend(sub.provenance)
-        merged.unresolved.extend(sub.unresolved)
+        for prov in sub.provenance:
+            if prov not in merged.provenance:
+                merged.provenance.append(prov)
+        for unres in sub.unresolved:
+            if unres not in merged.unresolved:
+                merged.unresolved.append(unres)
     return merged
 
 
@@ -216,9 +256,11 @@ def _analyze_single_dir(
     probe_make: bool = False,
     make_targets: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
+    on_probe_start: Callable[[], None] | None = None,
+    exclude_dirs: Sequence[Path] = (),
 ) -> tuple[ImportCandidate | None, list[str]]:
     warnings: list[str] = []
-    hdl, filelists, cocotb_py = _collect_local_files(design_dir)
+    hdl, filelists, cocotb_py = _collect_local_files(design_dir, exclude_dirs=exclude_dirs)
     makefile = _find_makefile(design_dir)
     make_info: StaticMakeInfo | None = None
     if makefile is not None:
@@ -226,46 +268,65 @@ def _analyze_single_dir(
         if probe_make:
             import shlex
 
+            from .makefile_probe import PROBE_WARNING, _QUERY_VARS
             from .makefile_static import _extract_bsc_flags, _record_define
 
+            if on_probe_start is not None:
+                on_probe_start()
             probed = probe_makefile(makefile, targets=make_targets)
             warnings.extend(probed.warnings)
+            probe_succeeded = not any(w != PROBE_WARNING for w in probed.warnings)
             pvars = probed.variables
             for tf_key in ("TOPFILE", "BSVFILE"):
-                if pvars.get(tf_key) and (
-                    not make_info.bsc_top_file
-                    or "$(" in make_info.bsc_top_file
-                    or "${" in make_info.bsc_top_file
-                ):
+                if pvars.get(tf_key):
                     make_info.bsc_top_file = pvars[tf_key]
+                    break
             for tm_key in ("TOPMODULE", "TOP_MODULE"):
-                if pvars.get(tm_key) and (
-                    not make_info.bsc_top_module
-                    or "$(" in make_info.bsc_top_module
-                    or "${" in make_info.bsc_top_module
-                ):
+                if pvars.get(tm_key):
                     make_info.bsc_top_module = pvars[tm_key]
+                    break
             for bp_key in ("BSC_PATH", "BSV_PATH"):
                 if pvars.get(bp_key):
                     make_info.bsc_search_paths = [
                         p for p in make_info.bsc_search_paths if "$(" not in p and "${" not in p
                     ]
-                    for entry in pvars[bp_key].split(":"):
+                    for entry in re.split(r"[:\s]+", pvars[bp_key].strip()):
                         if entry and entry not in make_info.bsc_search_paths:
                             make_info.bsc_search_paths.append(entry)
+            for bf_key in ("BSC_COMP_FLAGS", "BSC_COMPILATION_FLAGS"):
+                if pvars.get(bf_key):
+                    try:
+                        bf_toks = shlex.split(pvars[bf_key])
+                    except ValueError:
+                        bf_toks = pvars[bf_key].split()
+                    _extract_bsc_flags(bf_toks, make_info, makefile, 0)
             for src_key in ("VERILOG_SOURCES", "VHDL_SOURCES"):
                 if pvars.get(src_key):
+                    static_mv = make_info.variables.get(src_key)
+                    if static_mv is not None:
+                        stale_toks = set(static_mv.expanded.split())
+                        make_info.hdl_sources = [
+                            s for s in make_info.hdl_sources if s not in stale_toks
+                        ]
                     for tok in pvars[src_key].split():
                         if tok and tok not in make_info.hdl_sources:
                             make_info.hdl_sources.append(tok)
-            if pvars.get("MODULE") and (
-                not make_info.cocotb_module or "$(" in make_info.cocotb_module
-            ):
+            if pvars.get("MODULE"):
                 make_info.cocotb_module = pvars["MODULE"]
-            if pvars.get("TOPLEVEL") and (
-                not make_info.cocotb_toplevel or "$(" in make_info.cocotb_toplevel
-            ):
+            if pvars.get("TOPLEVEL"):
                 make_info.cocotb_toplevel = pvars["TOPLEVEL"]
+            if pvars.get("REPO"):
+                repo_val = pvars["REPO"]
+
+                def _sub_repo(val: str) -> str:
+                    return val.replace("$(REPO)", repo_val).replace("${REPO}", repo_val)
+
+                if make_info.bsc_top_file:
+                    make_info.bsc_top_file = _sub_repo(make_info.bsc_top_file)
+                if make_info.bsc_top_module:
+                    make_info.bsc_top_module = _sub_repo(make_info.bsc_top_module)
+                make_info.bsc_search_paths = [_sub_repo(p) for p in make_info.bsc_search_paths]
+                make_info.hdl_sources = [_sub_repo(p) for p in make_info.hdl_sources]
             for line in probed.dry_run_lines:
                 try:
                     toks = shlex.split(line)
@@ -297,6 +358,11 @@ def _analyze_single_dir(
                             )
                         elif tok.endswith((".sv", ".v")) and tok not in make_info.hdl_sources:
                             make_info.hdl_sources.append(tok)
+                elif cmd in ("ghdl", "nvc"):
+                    for tok in toks[1:]:
+                        if tok.startswith("--std="):
+                            std = tok.split("=", 1)[1]
+                            make_info.vhdl_standard = "2008" if std in ("08", "2008") else std
             # Only clear `make_var` unresolved entries that no longer remain unexpanded in fields.
             still_referenced_text = " ".join(
                 [
@@ -313,11 +379,28 @@ def _analyze_single_dir(
                 and f"$({k})" not in still_referenced_text
                 and f"${{{k}}}" not in still_referenced_text
             }
-            if resolved_names:
+            cleared_cond_items = set()
+            if probe_succeeded:
+                queried_set = frozenset(_QUERY_VARS)
+                for cb in make_info.cond_blocks:
+                    if cb.has_includes or cb.has_other_directives:
+                        continue
+                    if cb.has_recipes and not make_targets:
+                        continue
+                    if cb.assigned_vars <= queried_set and all(
+                        v in pvars
+                        or not (
+                            v in make_info.variables and make_info.variables[v].expanded.strip()
+                        )
+                        for v in cb.assigned_vars
+                    ):
+                        cleared_cond_items.add(cb.item)
+            if resolved_names or cleared_cond_items:
                 make_info.unresolved = [
                     u
                     for u in make_info.unresolved
                     if not (u.kind == "make_var" and u.name in resolved_names)
+                    and u not in cleared_cond_items
                 ]
 
     filelist = _merge_filelists(filelists, design_dir, env=env)
@@ -390,6 +473,7 @@ def analyze_path(
     probe_make: bool = False,
     make_targets: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
+    on_probe_start: Callable[[], None] | None = None,
 ) -> ImportReport:
     """Analyze `target` and return an `ImportReport` without writing any files."""
     root = target.resolve()
@@ -400,9 +484,23 @@ def analyze_path(
     candidates: list[ImportCandidate] = []
     global_warnings: list[str] = []
     seen_names: set[str] = set()
+    probe_notified = False
 
-    for d in design_dirs:
+    def _notify_probe_once() -> None:
+        nonlocal probe_notified
+        if not probe_notified:
+            probe_notified = True
+            if on_probe_start is not None:
+                on_probe_start()
+
+    resolved_design_dirs = [d.resolve() for d in design_dirs]
+    for d, d_res in zip(design_dirs, resolved_design_dirs):
         explicit = name if len(design_dirs) == 1 else None
+        nested_designs = [
+            other
+            for other in resolved_design_dirs
+            if other != d_res and other.is_relative_to(d_res)
+        ]
         cand, warns = _analyze_single_dir(
             d,
             project_root=root,
@@ -410,6 +508,8 @@ def analyze_path(
             probe_make=probe_make,
             make_targets=make_targets,
             env=env,
+            on_probe_start=_notify_probe_once if on_probe_start is not None else None,
+            exclude_dirs=nested_designs,
         )
         for w in warns:
             if w not in global_warnings:

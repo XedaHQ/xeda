@@ -7,10 +7,9 @@ from live introspection at install time, so it always matches the installed vers
 from __future__ import annotations
 
 import logging
-import shutil
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from collections.abc import Mapping, Sequence
 from typing import Dict, Iterator, List, Optional, cast
 
 from importlib_resources import as_file, files
@@ -19,6 +18,7 @@ from .flow_runner import get_flow_class
 from .introspect import flows_info, results_info, settings_info
 from .introspect_types import FlowInfo
 from .package_paths import impl_module
+from .utils import replacing_copy, replacing_file
 
 log = logging.getLogger(__name__)
 
@@ -197,25 +197,65 @@ def install_skill(dest_dir: Path, force: bool = False) -> List[Path]:
     """Write the skill into `dest_dir/xeda/`, regenerating the flow catalog, and return the paths
     written. Refuse to overwrite an existing installation unless `force` is true.
     """
-    target = Path(dest_dir) / SKILL_NAME
-    if target.exists() and not force:
+    dest = Path(dest_dir)
+    target = dest / SKILL_NAME
+    if (target.exists() or target.is_symlink()) and not force:
         raise FileExistsError(
             f"{target} already exists. Pass --force to overwrite it, or choose another --dir."
         )
-    written: List[Path] = []
 
-    (target / "references").mkdir(parents=True, exist_ok=True)
+    cur = dest
+    while True:
+        if cur.is_symlink():
+            raise OSError(f"Refusing to traverse symlink {cur}")
+        if cur.exists():
+            if not cur.is_dir():
+                raise FileExistsError(f"Cannot create directory at non-directory {cur}")
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    refs_dir = target / "references"
+    for comp in (dest, target, refs_dir):
+        if comp.is_symlink():
+            raise OSError(f"Refusing to traverse symlink {comp}")
+        if comp.exists() and not comp.is_dir():
+            raise FileExistsError(f"Cannot create directory at non-directory {comp}")
+
+    written: List[Path] = []
+    skill_md = target / "SKILL.md"
+    flows_md = refs_dir / "flows.md"
+
     # Copy while the resource context is open: the sources may live in a temporary directory
     # that only exists for the duration of the `with`.
     with skill_source_dir() as source:
-        shutil.copyfile(source / "SKILL.md", target / "SKILL.md")
-        written.append(target / "SKILL.md")
-        for reference in sorted((source / "references").glob("*.md")):
-            shutil.copyfile(reference, target / "references" / reference.name)
-            written.append(target / "references" / reference.name)
+        references = sorted((source / "references").glob("*.md"))
+        for dst in (skill_md, *(refs_dir / ref.name for ref in references), flows_md):
+            if dst.is_symlink():
+                raise OSError(f"Refusing to overwrite symlink {dst}")
+            if dst.exists() and dst.is_dir():
+                raise IsADirectoryError(f"Refusing to overwrite directory {dst}")
 
-    flows_md = target / "references" / "flows.md"
-    flows_md.write_text(generate_flows_reference(), encoding="utf-8")
+        flows_text = generate_flows_reference()
+        refs_dir.mkdir(parents=True, exist_ok=True)
+
+        if skill_md.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink {skill_md}")
+        replacing_copy(source / "SKILL.md", skill_md)
+        written.append(skill_md)
+
+        for reference in references:
+            dst = refs_dir / reference.name
+            if dst.is_symlink():
+                raise OSError(f"Refusing to overwrite symlink {dst}")
+            replacing_copy(reference, dst)
+            written.append(dst)
+
+    if flows_md.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink {flows_md}")
+    with replacing_file(flows_md, "w", encoding="utf-8") as fh:
+        fh.write(flows_text)
     written.append(flows_md)
     return written
 

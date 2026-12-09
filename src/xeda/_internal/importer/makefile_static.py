@@ -26,6 +26,10 @@ _COND_IFEQ_RE = re.compile(r"^(?:else\s+)?(ifeq|ifneq)\s*\((.*)\)\s*$")
 _COND_IFEQ_QUOTED_RE = re.compile(
     r"""^(?:else\s+)?(ifeq|ifneq)\s+(?:"([^"]*)"|'([^']*)')\s+(?:"([^"]*)"|'([^']*)')\s*$"""
 )
+_TARGET_ASSIGN_RE = re.compile(
+    r"^[^#:=]+:\s*(?:export\s+|override\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*(?:\+=|:=|::=|\?=|=)"
+)
+_RULE_HEADER_RE = re.compile(r"^[^#:=]+:(?!=).*$")
 _VAR_REF_RE = re.compile(r"\$\(([^()$]+)\)|\$\{([^${}]+)\}")
 _BUILTIN_MAKE_FUNCS = frozenset(
     {
@@ -81,6 +85,18 @@ class MakeVar:
     known: bool = True
     unresolved_refs: tuple[str, ...] = ()
     immediate: bool = False
+    cyclic: bool = False
+
+
+@dataclass
+class MakeCondBlock:
+    """Tracks statements inside a statically suppressed `make_cond` conditional block."""
+
+    item: UnresolvedItem
+    assigned_vars: set[str] = field(default_factory=set)
+    has_includes: bool = False
+    has_recipes: bool = False
+    has_other_directives: bool = False
 
 
 @dataclass
@@ -105,6 +121,7 @@ class StaticMakeInfo:
     vhdl_standard: str | None = None
     provenance: list[Provenance] = field(default_factory=list)
     unresolved: list[UnresolvedItem] = field(default_factory=list)
+    cond_blocks: list[MakeCondBlock] = field(default_factory=list)
 
 
 def _strip_comment(line: str) -> str:
@@ -149,16 +166,19 @@ def _logical_lines(text: str) -> list[tuple[int, str, bool]]:
     return result
 
 
-def _expand_expr(
+def _expand_expr_inner(
     text: str,
     variables: Mapping[str, MakeVar],
     env: Mapping[str, str],
     *,
     curdir: Path,
     max_depth: int = 8,
-) -> tuple[str, list[str]]:
-    """Expand `$(VAR)` / `${VAR}` without executing shell commands."""
+    visiting: frozenset[str] = frozenset(),
+) -> tuple[str, list[str], set[str]]:
+    """Expand `$(VAR)` / `${VAR}` without executing shell commands, tracking variable cycles."""
     unresolved: list[str] = []
+    cyclic: set[str] = set()
+    blocked: set[str] = set()
     out = text
     for _ in range(max_depth):
         changed = False
@@ -182,25 +202,62 @@ def _expand_expr(
                 if head == "strip" and len(parts) == 2:
                     changed = True
                     return " ".join(parts[1].split())
-                if head == "shell":
-                    unresolved.append(f"$({expr})")
-                    return match.group(0)
-                unresolved.append(f"$({expr})")
+                fn_ref = f"$({expr})"
+                if fn_ref not in unresolved:
+                    unresolved.append(fn_ref)
                 return match.group(0)
             if head == "CURDIR":
                 changed = True
                 return str(curdir)
             if head in _MAKE_AUTO_VARS:
                 return match.group(0)
+            if head in blocked:
+                return match.group(0)
+            if head in visiting:
+                cyclic.add(head)
+                blocked.add(head)
+                if head not in unresolved:
+                    unresolved.append(head)
+                return match.group(0)
             if head in variables:
                 mv = variables[head]
-                changed = True
                 if mv.immediate:
                     if not mv.known:
-                        unresolved.extend(mv.unresolved_refs or (head,))
+                        refs = mv.unresolved_refs or (head,)
+                        for u in refs:
+                            if u not in unresolved:
+                                unresolved.append(u)
+                            blocked.add(u)
+                    if mv.cyclic:
+                        cyclic.add(head)
+                    if mv.expanded != match.group(0):
+                        changed = True
                     return mv.expanded
                 # Recursive (`=`) variables expand their raw definition at the point of use.
-                return mv.raw
+                if max_depth <= 0:
+                    blocked.add(head)
+                    if head not in unresolved:
+                        unresolved.append(head)
+                    return match.group(0)
+                sub_exp, sub_unres, sub_cyclic = _expand_expr_inner(
+                    mv.raw,
+                    variables,
+                    env,
+                    curdir=curdir,
+                    max_depth=max_depth - 1,
+                    visiting=visiting | {head},
+                )
+                for u in sub_unres:
+                    if u not in unresolved:
+                        unresolved.append(u)
+                if sub_cyclic:
+                    cyclic.update(sub_cyclic)
+                    cyclic.add(head)
+                    blocked.update(sub_cyclic)
+                    blocked.add(head)
+                if sub_exp != match.group(0):
+                    changed = True
+                return sub_exp
             if head in env:
                 changed = True
                 return env[head]
@@ -213,6 +270,27 @@ def _expand_expr(
             out = new_out
             break
         out = new_out
+    return out, unresolved, cyclic
+
+
+def _expand_expr(
+    text: str,
+    variables: Mapping[str, MakeVar],
+    env: Mapping[str, str],
+    *,
+    curdir: Path,
+    max_depth: int = 8,
+    visiting: frozenset[str] = frozenset(),
+) -> tuple[str, list[str]]:
+    """Expand `$(VAR)` / `${VAR}` without executing shell commands."""
+    out, unresolved, _ = _expand_expr_inner(
+        text,
+        variables,
+        env,
+        curdir=curdir,
+        max_depth=max_depth,
+        visiting=visiting,
+    )
     return out, unresolved
 
 
@@ -265,13 +343,34 @@ def _parse_makefile_body(
     depth: int,
 ) -> None:
     text = resolved.read_text(encoding="utf-8", errors="replace")
-    # Stack of `(any_branch_matched_so_far, current_branch_active)`.
-    cond_stack: list[tuple[bool, bool]] = []
+    # Stack of `(any_branch_matched_so_far, current_branch_active, suppressed_cond_block)`.
+    cond_stack: list[tuple[bool, bool, MakeCondBlock | None]] = []
 
-    def _eval_cond(line_text: str, line_no: int) -> tuple[bool, bool | None] | None:
+    def _match_cond_else(line_text: str) -> bool | None:
+        if (
+            _COND_IFDEF_RE.match(line_text)
+            or _COND_IFEQ_RE.match(line_text)
+            or _COND_IFEQ_QUOTED_RE.match(line_text)
+        ):
+            return line_text.startswith("else")
+        return None
+
+    def _record_make_cond(bad_fn: str, line_no: int) -> MakeCondBlock:
+        item = UnresolvedItem(
+            kind="make_cond",
+            name=bad_fn,
+            reason=f"Makefile conditional depends on unsupported function `{bad_fn}`; try `--probe-make`.",
+            source=str(resolved),
+            line=line_no,
+        )
+        info.unresolved.append(item)
+        block = MakeCondBlock(item=item)
+        info.cond_blocks.append(block)
+        return block
+
+    def _eval_cond_active(line_text: str, line_no: int) -> tuple[bool | None, MakeCondBlock | None]:
         m_ifdef = _COND_IFDEF_RE.match(line_text)
         if m_ifdef:
-            is_else = line_text.startswith("else")
             kw, var_name = m_ifdef.group(1), m_ifdef.group(2)
             if var_name in variables:
                 mv = variables[var_name]
@@ -280,10 +379,9 @@ def _parse_makefile_body(
                 defined = bool((mv.expanded if mv.immediate else mv.raw).strip())
             else:
                 defined = bool(env.get(var_name))
-            return is_else, (defined if kw == "ifdef" else not defined)
+            return (defined if kw == "ifdef" else not defined), None
         m_ifeq = _COND_IFEQ_RE.match(line_text)
         if m_ifeq:
-            is_else = line_text.startswith("else")
             kw, body = m_ifeq.group(1), m_ifeq.group(2)
             if "," in body:
                 lhs, rhs = body.split(",", 1)
@@ -291,24 +389,14 @@ def _parse_makefile_body(
                 rhs_e, u_r = _expand_expr(rhs.strip(), variables, env, curdir=curdir)
                 bad_fn = _has_unsupported_func(u_l + u_r)
                 if bad_fn is not None:
-                    info.unresolved.append(
-                        UnresolvedItem(
-                            kind="make_cond",
-                            name=bad_fn,
-                            reason=f"Makefile conditional depends on unsupported function `{bad_fn}`; try `--probe-make`.",
-                            source=str(resolved),
-                            line=line_no,
-                        )
-                    )
-                    return is_else, None
+                    return None, _record_make_cond(bad_fn, line_no)
                 lhs_clean = _VAR_REF_RE.sub("", lhs_e).strip().strip("'\"")
                 rhs_clean = _VAR_REF_RE.sub("", rhs_e).strip().strip("'\"")
                 eq = lhs_clean == rhs_clean
-                return is_else, (eq if kw == "ifeq" else not eq)
-            return is_else, False
+                return (eq if kw == "ifeq" else not eq), None
+            return False, None
         m_ifeq_q = _COND_IFEQ_QUOTED_RE.match(line_text)
         if m_ifeq_q:
-            is_else = line_text.startswith("else")
             kw = m_ifeq_q.group(1)
             lhs = m_ifeq_q.group(2) if m_ifeq_q.group(2) is not None else (m_ifeq_q.group(3) or "")
             rhs = m_ifeq_q.group(4) if m_ifeq_q.group(4) is not None else (m_ifeq_q.group(5) or "")
@@ -316,53 +404,72 @@ def _parse_makefile_body(
             rhs_e, u_r = _expand_expr(rhs, variables, env, curdir=curdir)
             bad_fn = _has_unsupported_func(u_l + u_r)
             if bad_fn is not None:
-                info.unresolved.append(
-                    UnresolvedItem(
-                        kind="make_cond",
-                        name=bad_fn,
-                        reason=f"Makefile conditional depends on unsupported function `{bad_fn}`; try `--probe-make`.",
-                        source=str(resolved),
-                        line=line_no,
-                    )
-                )
-                return is_else, None
+                return None, _record_make_cond(bad_fn, line_no)
             eq = _VAR_REF_RE.sub("", lhs_e) == _VAR_REF_RE.sub("", rhs_e)
-            return is_else, (eq if kw == "ifeq" else not eq)
-        return None
+            return (eq if kw == "ifeq" else not eq), None
+        return False, None
 
     for line_no, line, is_recipe in _logical_lines(text):
-        active = all(cur_active for _, cur_active in cond_stack)
+        active = all(cur_active for _, cur_active, _ in cond_stack)
 
         if not is_recipe:
             if line == "else":
                 if cond_stack:
-                    matched_before, _ = cond_stack[-1]
-                    cond_stack[-1] = (True, not matched_before)
+                    matched_before, _, sup_block = cond_stack[-1]
+                    parent_active = all(cur_active for _, cur_active, _ in cond_stack[:-1])
+                    cond_stack[-1] = (True, parent_active and not matched_before, sup_block)
                 continue
             if line == "endif":
                 if cond_stack:
                     cond_stack.pop()
                 continue
-            cond_res = _eval_cond(line, line_no)
-            if cond_res is not None:
-                is_else, cond_val = cond_res
-                if cond_val is None:
-                    # Unknown conditional: suppress both branches (`matched_before=True, active=False`).
-                    if is_else:
-                        if cond_stack:
-                            cond_stack[-1] = (True, False)
-                    else:
-                        cond_stack.append((True, False))
-                elif is_else:
+            cond_is_else = _match_cond_else(line)
+            if cond_is_else is not None:
+                if cond_is_else:
                     if cond_stack:
-                        matched_before, _ = cond_stack[-1]
-                        now_active = (not matched_before) and cond_val
-                        cond_stack[-1] = (matched_before or now_active, now_active)
+                        matched_before, _, sup_block = cond_stack[-1]
+                        parent_active = all(cur_active for _, cur_active, _ in cond_stack[:-1])
+                        if not parent_active or matched_before:
+                            cond_stack[-1] = (True, False, sup_block)
+                        else:
+                            cond_val, new_block = _eval_cond_active(line, line_no)
+                            if cond_val is None:
+                                cond_stack[-1] = (True, False, new_block)
+                            else:
+                                cond_stack[-1] = (cond_val, cond_val, None)
                 else:
-                    cond_stack.append((cond_val, cond_val))
+                    if not active:
+                        cond_stack.append((True, False, None))
+                    else:
+                        cond_val, new_block = _eval_cond_active(line, line_no)
+                        if cond_val is None:
+                            cond_stack.append((True, False, new_block))
+                        else:
+                            cond_stack.append((cond_val, cond_val, None))
                 continue
 
         if not active:
+            sup_blocks = [cb for _, _, cb in cond_stack if cb is not None]
+            if sup_blocks:
+                if is_recipe:
+                    for cb in sup_blocks:
+                        cb.has_recipes = True
+                elif _INCLUDE_RE.match(line):
+                    for cb in sup_blocks:
+                        cb.has_includes = True
+                elif (m_sup_assign := _ASSIGN_RE.match(line)) is not None:
+                    sup_var = m_sup_assign.group(1)
+                    for cb in sup_blocks:
+                        cb.assigned_vars.add(sup_var)
+                elif _TARGET_ASSIGN_RE.match(line):
+                    for cb in sup_blocks:
+                        cb.has_other_directives = True
+                elif _RULE_HEADER_RE.match(line):
+                    for cb in sup_blocks:
+                        cb.has_recipes = True
+                else:
+                    for cb in sup_blocks:
+                        cb.has_other_directives = True
             continue
 
         if is_recipe:
@@ -426,23 +533,53 @@ def _parse_makefile_body(
                         immediate=True,
                     )
                     continue
-            expanded, unres = _expand_expr(rhs, variables, env, curdir=curdir)
             if op == "+=" and name in variables:
                 prev = variables[name]
                 combined_raw = f"{prev.raw} {rhs}".strip()
-                combined_exp = f"{prev.expanded} {expanded}".strip()
-                combined_unres = tuple(dict.fromkeys([*prev.unresolved_refs, *unres]))
-                variables[name] = MakeVar(
-                    name=name,
-                    raw=combined_raw,
-                    expanded=combined_exp,
-                    source=resolved,
-                    line=line_no,
-                    known=not combined_unres,
-                    unresolved_refs=combined_unres,
-                    immediate=prev.immediate,
-                )
+                if prev.immediate:
+                    expanded, unres, cyc = _expand_expr_inner(rhs, variables, env, curdir=curdir)
+                    combined_exp = f"{prev.expanded} {expanded}".strip()
+                    combined_unres = tuple(dict.fromkeys([*prev.unresolved_refs, *unres]))
+                    variables[name] = MakeVar(
+                        name=name,
+                        raw=combined_raw,
+                        expanded=combined_exp,
+                        source=resolved,
+                        line=line_no,
+                        known=not combined_unres,
+                        unresolved_refs=combined_unres,
+                        immediate=True,
+                        cyclic=prev.cyclic or bool(cyc),
+                    )
+                else:
+                    combined_exp, unres, cyc = _expand_expr_inner(
+                        combined_raw,
+                        variables,
+                        env,
+                        curdir=curdir,
+                        visiting=frozenset({name}),
+                    )
+                    variables[name] = MakeVar(
+                        name=name,
+                        raw=combined_raw,
+                        expanded=combined_exp,
+                        source=resolved,
+                        line=line_no,
+                        known=not unres,
+                        unresolved_refs=tuple(dict.fromkeys(unres)),
+                        immediate=False,
+                        cyclic=bool(cyc),
+                    )
             else:
+                is_immediate = op in (":=", "::=")
+                init_visiting = frozenset() if is_immediate else frozenset({name})
+                expanded, unres, cyc = _expand_expr_inner(
+                    rhs,
+                    variables,
+                    env,
+                    curdir=curdir,
+                    visiting=init_visiting,
+                )
                 variables[name] = MakeVar(
                     name=name,
                     raw=rhs,
@@ -451,7 +588,8 @@ def _parse_makefile_body(
                     line=line_no,
                     known=not unres,
                     unresolved_refs=tuple(dict.fromkeys(unres)),
-                    immediate=op in (":=", "::="),
+                    immediate=is_immediate,
+                    cyclic=bool(cyc),
                 )
 
 
@@ -540,7 +678,13 @@ def parse_makefile_static(
         for name, mv in list(variables.items()):
             if mv.immediate:
                 continue
-            exp, unres = _expand_expr(mv.raw, variables, env_map, curdir=curdir)
+            exp, unres, cyc = _expand_expr_inner(
+                mv.raw,
+                variables,
+                env_map,
+                curdir=curdir,
+                visiting=frozenset({name}),
+            )
             variables[name] = MakeVar(
                 name=name,
                 raw=mv.raw,
@@ -550,6 +694,7 @@ def parse_makefile_static(
                 known=not unres,
                 unresolved_refs=tuple(dict.fromkeys(unres)),
                 immediate=False,
+                cyclic=bool(cyc),
             )
     info.variables = variables
 
@@ -637,6 +782,18 @@ def parse_makefile_static(
     # Record unresolved variables that are clearly required path roots (e.g. `$(REPO)/...` or
     # `REPO ?= $(FLUTE)`), rather than optional empty GNU Make hook variables like `BSC_COMP_FLAG1`.
     seen_unres: set[str] = {u.name for u in info.unresolved}
+    for var_name, mv in variables.items():
+        if mv.cyclic and var_name not in seen_unres:
+            seen_unres.add(var_name)
+            info.unresolved.append(
+                UnresolvedItem(
+                    kind="make_var",
+                    name=var_name,
+                    reason=f"Makefile variable `{var_name}` has a recursive reference cycle.",
+                    source=str(mv.source),
+                    line=mv.line,
+                )
+            )
     for var_name in ("REPO", "VERILOG_SOURCES", "VHDL_SOURCES", "TOPFILE"):
         found = variables.get(var_name)
         if found and found.unresolved_refs:

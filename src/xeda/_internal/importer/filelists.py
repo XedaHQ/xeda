@@ -36,6 +36,13 @@ def _strip_block_comments(text: str) -> str:
                 out.append("\n")
             idx += 1
             continue
+        if ch == "\n":
+            in_single = False
+            in_double = False
+            escaped = False
+            out.append("\n")
+            idx += 1
+            continue
         if escaped:
             escaped = False
             out.append(ch)
@@ -49,11 +56,17 @@ def _strip_block_comments(text: str) -> str:
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
-            in_double = not in_single if False else not in_double
-        elif not in_single and not in_double and ch == "/" and idx + 1 < n and text[idx + 1] == "*":
-            in_block = True
-            idx += 2
-            continue
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == "/" and idx + 1 < n and text[idx + 1] == "*":
+                in_block = True
+                idx += 2
+                continue
+            if ch == "#" or (ch == "/" and idx + 1 < n and text[idx + 1] == "/"):
+                while idx < n and text[idx] != "\n":
+                    out.append(text[idx])
+                    idx += 1
+                continue
         out.append(ch)
         idx += 1
     return "".join(out)
@@ -131,6 +144,8 @@ def parse_filelist(
     base_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
     _active: set[tuple[Path, Path]] | None = None,
+    _cache: dict[tuple[Path, Path], FilelistInfo] | None = None,
+    _cycle_flag: list[bool] | None = None,
 ) -> FilelistInfo:
     """Parse a `.f` / `.flist` / `.vc` file without executing anything."""
     info = FilelistInfo()
@@ -138,13 +153,34 @@ def parse_filelist(
     root = (base_dir or resolved.parent).resolve()
     env_map = os.environ if env is None else env
     active = _active if _active is not None else set()
+    cache = _cache if _cache is not None else {}
     key = (resolved, root)
-    if key in active or not resolved.is_file():
+    if key in cache:
+        return cache[key]
+    if key in active:
+        if _cycle_flag is not None:
+            _cycle_flag[0] = True
+        return info
+    if not resolved.is_file():
         return info
     active.add(key)
+    local_cycle = [False]
 
     try:
-        return _parse_filelist_body(resolved, root=root, env_map=env_map, active=active, info=info)
+        res = _parse_filelist_body(
+            resolved,
+            root=root,
+            env_map=env_map,
+            active=active,
+            cache=cache,
+            cycle_flag=local_cycle,
+            info=info,
+        )
+        if not local_cycle[0]:
+            cache[key] = res
+        elif _cycle_flag is not None:
+            _cycle_flag[0] = True
+        return res
     finally:
         active.discard(key)
 
@@ -155,6 +191,8 @@ def _parse_filelist_body(
     root: Path,
     env_map: Mapping[str, str],
     active: set[tuple[Path, Path]],
+    cache: dict[tuple[Path, Path], FilelistInfo],
+    cycle_flag: list[bool],
     info: FilelistInfo,
 ) -> FilelistInfo:
     raw = resolved.read_text(encoding="utf-8", errors="replace")
@@ -310,6 +348,8 @@ def _parse_filelist_body(
                         base_dir=nested_path.parent if tok == "-F" else root,
                         env=env_map,
                         _active=active,
+                        _cache=cache,
+                        _cycle_flag=cycle_flag,
                     )
                     for nf in sub.included_filelists:
                         if nf not in info.included_filelists:
@@ -324,8 +364,12 @@ def _parse_filelist_body(
                         if d not in info.libdirs:
                             info.libdirs.append(d)
                     info.defines.update(sub.defines)
-                    info.provenance.extend(sub.provenance)
-                    info.unresolved.extend(sub.unresolved)
+                    for prov in sub.provenance:
+                        if prov not in info.provenance:
+                            info.provenance.append(prov)
+                    for unres in sub.unresolved:
+                        if unres not in info.unresolved:
+                            info.unresolved.append(unres)
                 continue
 
             if tok in ("-y", "-v") and idx < len(tokens):
