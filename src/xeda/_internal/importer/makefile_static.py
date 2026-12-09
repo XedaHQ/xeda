@@ -148,6 +148,7 @@ class StaticMakeInfo:
     cocotb_toplevel: str | None = None
     vhdl_standard: str | None = None
     provenance: list[Provenance] = field(default_factory=list)
+    bsc_provenance: set[Provenance] = field(default_factory=set)
     unresolved: list[UnresolvedItem] = field(default_factory=list)
     cond_blocks: list[MakeCondBlock] = field(default_factory=list)
 
@@ -421,9 +422,12 @@ def _parse_makefile_file(
     active_includes: set[Path],
     depth: int = 0,
     include_budget: list[int] | None = None,
+    seen_limit_failures: set[UnresolvedItem] | None = None,
 ) -> None:
     if include_budget is None:
         include_budget = [256]
+    if seen_limit_failures is None:
+        seen_limit_failures = set()
     resolved = makefile.resolve()
     if resolved in active_includes or not resolved.is_file():
         return
@@ -434,7 +438,8 @@ def _parse_makefile_file(
             reason="Makefile include depth or visit budget exceeded.",
             source=str(resolved),
         )
-        if item not in info.unresolved:
+        if item not in seen_limit_failures:
+            seen_limit_failures.add(item)
             info.unresolved.append(item)
         return
     include_budget[0] -= 1
@@ -452,6 +457,7 @@ def _parse_makefile_file(
             active_includes=active_includes,
             depth=depth,
             include_budget=include_budget,
+            seen_limit_failures=seen_limit_failures,
         )
     finally:
         active_includes.discard(resolved)
@@ -474,6 +480,7 @@ def _parse_makefile_body(
     active_includes: set[Path],
     depth: int,
     include_budget: list[int],
+    seen_limit_failures: set[UnresolvedItem],
 ) -> None:
     text = resolved.read_text(encoding="utf-8", errors="replace")
     # Stack of `(any_branch_matched_so_far, current_branch_active, suppressed_cond_block)`.
@@ -488,11 +495,12 @@ def _parse_makefile_body(
             return line_text.startswith("else")
         return None
 
-    def _record_make_cond(bad_fn: str, line_no: int) -> MakeCondBlock:
+    def _record_make_cond(name: str, line_no: int, *, reason: str | None = None) -> MakeCondBlock:
         item = UnresolvedItem(
             kind="make_cond",
-            name=bad_fn,
-            reason=f"Makefile conditional depends on unsupported function `{bad_fn}`; try `--probe-make`.",
+            name=name,
+            reason=reason
+            or f"Makefile conditional depends on unsupported function `{name}`; try `--probe-make`.",
             source=str(resolved),
             line=line_no,
         )
@@ -500,6 +508,18 @@ def _parse_makefile_body(
         block = MakeCondBlock(item=item)
         info.cond_blocks.append(block)
         return block
+
+    def _unresolved_cond_block(unres: list[str], line_no: int) -> MakeCondBlock | None:
+        if "__expansion_budget__" in unres:
+            return _record_make_cond(
+                "__expansion_budget__",
+                line_no,
+                reason="Makefile conditional expansion exceeded maximum budget; try `--probe-make`.",
+            )
+        bad_fn = _has_unsupported_func(unres)
+        if bad_fn is not None:
+            return _record_make_cond(bad_fn, line_no)
+        return None
 
     def _eval_cond_active(line_text: str, line_no: int) -> tuple[bool | None, MakeCondBlock | None]:
         m_ifdef = _COND_IFDEF_RE.match(line_text)
@@ -520,9 +540,9 @@ def _parse_makefile_body(
                 lhs, rhs = body.split(",", 1)
                 lhs_e, u_l = _expand_expr(lhs.strip(), variables, env, curdir=curdir)
                 rhs_e, u_r = _expand_expr(rhs.strip(), variables, env, curdir=curdir)
-                bad_fn = _has_unsupported_func(u_l + u_r)
-                if bad_fn is not None:
-                    return None, _record_make_cond(bad_fn, line_no)
+                block = _unresolved_cond_block(u_l + u_r, line_no)
+                if block is not None:
+                    return None, block
                 lhs_clean = _VAR_REF_RE.sub("", lhs_e).strip().strip("'\"")
                 rhs_clean = _VAR_REF_RE.sub("", rhs_e).strip().strip("'\"")
                 eq = lhs_clean == rhs_clean
@@ -535,9 +555,9 @@ def _parse_makefile_body(
             rhs = m_ifeq_q.group(4) if m_ifeq_q.group(4) is not None else (m_ifeq_q.group(5) or "")
             lhs_e, u_l = _expand_expr(lhs, variables, env, curdir=curdir)
             rhs_e, u_r = _expand_expr(rhs, variables, env, curdir=curdir)
-            bad_fn = _has_unsupported_func(u_l + u_r)
-            if bad_fn is not None:
-                return None, _record_make_cond(bad_fn, line_no)
+            block = _unresolved_cond_block(u_l + u_r, line_no)
+            if block is not None:
+                return None, block
             eq = _VAR_REF_RE.sub("", lhs_e) == _VAR_REF_RE.sub("", rhs_e)
             return (eq if kw == "ifeq" else not eq), None
         return False, None
@@ -637,6 +657,7 @@ def _parse_makefile_body(
                         active_includes=active_includes,
                         depth=depth + 1,
                         include_budget=include_budget,
+                        seen_limit_failures=seen_limit_failures,
                     )
                 elif not optional:
                     info.unresolved.append(
@@ -746,7 +767,9 @@ def _extract_bsc_flags(tokens: list[str], info: StaticMakeInfo, src: Path, line_
         idx += 1
         if tok == "-cpp":
             info.bsc_cpp = True
-            info.provenance.append(Provenance("flows.bsc.cpp", True, str(src), line_no))
+            prov = Provenance("flows.bsc.cpp", True, str(src), line_no)
+            info.provenance.append(prov)
+            info.bsc_provenance.add(prov)
         elif tok == "-Xcpp" and idx < len(tokens):
             info.bsc_cpp = True
             arg = tokens[idx]
@@ -760,15 +783,43 @@ def _extract_bsc_flags(tokens: list[str], info: StaticMakeInfo, src: Path, line_
                 sub = sub_toks[sub_i]
                 sub_i += 1
                 if sub.startswith("-D") and len(sub) > 2:
-                    _record_define(info.bsc_defines, sub[2:], info.provenance, src, line_no)
+                    _record_define(
+                        info.bsc_defines,
+                        sub[2:],
+                        info.provenance,
+                        src,
+                        line_no,
+                        info.bsc_provenance,
+                    )
                 elif sub == "-D" and sub_i < len(sub_toks):
-                    _record_define(info.bsc_defines, sub_toks[sub_i], info.provenance, src, line_no)
+                    _record_define(
+                        info.bsc_defines,
+                        sub_toks[sub_i],
+                        info.provenance,
+                        src,
+                        line_no,
+                        info.bsc_provenance,
+                    )
                     sub_i += 1
         elif tok == "-D" and idx < len(tokens):
-            _record_define(info.bsc_defines, tokens[idx], info.provenance, src, line_no)
+            _record_define(
+                info.bsc_defines,
+                tokens[idx],
+                info.provenance,
+                src,
+                line_no,
+                info.bsc_provenance,
+            )
             idx += 1
         elif tok.startswith("-D") and len(tok) > 2:
-            _record_define(info.bsc_defines, tok[2:], info.provenance, src, line_no)
+            _record_define(
+                info.bsc_defines,
+                tok[2:],
+                info.provenance,
+                src,
+                line_no,
+                info.bsc_provenance,
+            )
         elif tok == "-p" and idx < len(tokens):
             for entry in tokens[idx].split(":"):
                 if entry and entry not in info.bsc_search_paths:
@@ -777,7 +828,9 @@ def _extract_bsc_flags(tokens: list[str], info: StaticMakeInfo, src: Path, line_
         elif tok == "-g" and idx < len(tokens):
             if not info.bsc_top_module:
                 info.bsc_top_module = tokens[idx]
-                info.provenance.append(Provenance("tb.top", tokens[idx], str(src), line_no))
+                prov = Provenance("tb.top", tokens[idx], str(src), line_no)
+                info.provenance.append(prov)
+                info.bsc_provenance.add(prov)
             idx += 1
         elif tok.endswith((".c", ".cc", ".cpp")) and tok not in info.bsc_c_sources:
             info.bsc_c_sources.append(tok)
@@ -789,6 +842,7 @@ def _record_define(
     provenance: list[Provenance],
     src: Path,
     line_no: int,
+    bsc_provenance: set[Provenance] | None = None,
 ) -> None:
     name = raw.split("=", 1)[0].strip()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
@@ -798,7 +852,10 @@ def _record_define(
         target[k] = v
     else:
         target[raw] = True
-    provenance.append(Provenance("rtl.defines", raw, str(src), line_no))
+    prov = Provenance("rtl.defines", raw, str(src), line_no)
+    provenance.append(prov)
+    if bsc_provenance is not None:
+        bsc_provenance.add(prov)
 
 
 def parse_makefile_static(
@@ -811,6 +868,7 @@ def parse_makefile_static(
     info = StaticMakeInfo(makefile=resolved)
     variables: dict[str, MakeVar] = {}
     include_budget = [256]
+    seen_limit_failures: set[UnresolvedItem] = set()
     _parse_makefile_file(
         resolved,
         curdir=curdir,
@@ -819,6 +877,7 @@ def parse_makefile_static(
         info=info,
         active_includes=set(),
         include_budget=include_budget,
+        seen_limit_failures=seen_limit_failures,
     )
 
     # Re-expand deferred (`=`) variables once all includes have been read (never `:=`/`::=`).

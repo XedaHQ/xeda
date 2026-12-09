@@ -329,11 +329,11 @@ def _has_compound_shell_syntax(line: str) -> bool:
             in_single = True
         elif ch == '"':
             in_double = True
-        elif ch in (";", "`"):
+        elif ch in (";", "`", "|"):
             return True
         elif ch == "$" and idx + 1 < n and stripped[idx + 1] == "(":
             return True
-        elif ch in ("&", "|") and idx + 1 < n and stripped[idx + 1] == ch:
+        elif ch == "&" and idx + 1 < n and stripped[idx + 1] == "&":
             return True
         idx += 1
     return in_single or in_double or escaped
@@ -354,15 +354,14 @@ def _reconcile_probed_bsc_flags(
     if not overridden_bf_keys:
         return
 
-    had_flag_tb_top = any(p.field == "tb.top" for p in make_info.provenance)
+    had_flag_tb_top = any(p.field == "tb.top" for p in make_info.bsc_provenance)
     make_info.bsc_cpp = False
     make_info.bsc_defines.clear()
     make_info.bsc_c_sources.clear()
     if had_flag_tb_top and not pvars.get("TOPMODULE") and not pvars.get("TOP_MODULE"):
         make_info.bsc_top_module = None
-    make_info.provenance = [
-        p for p in make_info.provenance if p.field not in ("flows.bsc.cpp", "rtl.defines", "tb.top")
-    ]
+    make_info.provenance = [p for p in make_info.provenance if p not in make_info.bsc_provenance]
+    make_info.bsc_provenance.clear()
 
     recipe_vars = dict(make_info.variables)
     for bf_key in overridden_bf_keys:
@@ -415,11 +414,7 @@ def _reconcile_probed_bsc_flags(
         if r_toks and Path(r_toks[0].lstrip("@-")).name == "bsc":
             _extract_bsc_flags(r_toks[1:], make_info, src, line_no)
 
-    dedup_prov: list[Provenance] = []
-    for p in make_info.provenance:
-        if p not in dedup_prov:
-            dedup_prov.append(p)
-    make_info.provenance = dedup_prov
+    make_info.provenance = list(dict.fromkeys(make_info.provenance))
 
 
 def _analyze_single_dir(

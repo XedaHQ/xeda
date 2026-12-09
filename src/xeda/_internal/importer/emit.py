@@ -398,16 +398,17 @@ def _validate_and_index_project(
             existing_names_to_file[inline_name] = None
             continue
 
-        post_p = _post_write_target_path(reg.parent / raw_file, planned_all_lexical)
+        entry_path = reg.parent / raw_file
+        post_p = _post_write_target_path(entry_path, planned_all_lexical)
         existing_files.add(post_p)
         if post_p not in planned_all_lexical:
-            if not post_p.is_file():
+            if not entry_path.is_file():
                 raise OSError(
                     f"Invalid existing design entry in {reg}: referenced file {raw_file!r} "
                     f"does not exist."
                 )
             try:
-                loaded_design = _read_design_file(post_p)
+                loaded_design = _read_design_file(entry_path)
             except (OSError, DesignError) as exc:
                 raise OSError(
                     f"Invalid existing design entry in {reg}: failed to read {raw_file!r}: {exc}"
@@ -418,7 +419,7 @@ def _validate_and_index_project(
                 )
             raw_name = loaded_design.get("name")
             if raw_name is None:
-                entry_name = post_p.stem.removesuffix(".xeda")
+                entry_name = entry_path.stem.removesuffix(".xeda")
             elif isinstance(raw_name, str) and raw_name:
                 entry_name = raw_name
             else:
@@ -428,7 +429,7 @@ def _validate_and_index_project(
         elif post_p in planned_lexical_targets:
             entry_name = planned_lexical_targets[post_p]
         else:
-            entry_name = planned_all_names.get(post_p) or _read_design_name_or_stem(post_p)
+            entry_name = planned_all_names.get(post_p) or _read_design_name_or_stem(entry_path)
 
         if not entry_name:
             raise OSError(
@@ -459,109 +460,54 @@ def _read_design_name_or_stem(p: Path, explicit_name: str | None = None) -> str:
     return p.stem.removesuffix(".xeda")
 
 
-def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | None]:
-    """Return `(close_bracket_idx, last_code_idx_before_close)` for a YAML flow list."""
-    depth = 0
-    in_single = False
-    in_double = False
-    escaped = False
-    in_comment = False
-    can_start_quote = True
-    last_code_idx: int | None = None
-    idx = open_idx
-    n = len(text)
-    while idx < n:
-        ch = text[idx]
-        if in_comment:
-            if ch == "\n":
-                in_comment = False
-                can_start_quote = True
-            idx += 1
-            continue
-        if in_single:
-            if ch == "'":
-                if idx + 1 < n and text[idx + 1] == "'":
-                    last_code_idx = idx + 1
-                    idx += 2
-                    continue
-                in_single = False
-                can_start_quote = False
-            last_code_idx = idx
-            idx += 1
-            continue
-        if in_double:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-                can_start_quote = False
-            last_code_idx = idx
-            idx += 1
-            continue
-        if ch == "#":
-            in_comment = True
-            idx += 1
-            continue
-        if ch == "'" and can_start_quote:
-            in_single = True
-            last_code_idx = idx
-            idx += 1
-            continue
-        if ch == '"' and can_start_quote:
-            in_double = True
-            last_code_idx = idx
-            idx += 1
-            continue
-        if ch == "[":
-            depth += 1
-            if depth > 1:
-                last_code_idx = idx
-            can_start_quote = True
-            idx += 1
-            continue
-        if ch == "]":
-            depth -= 1
-            if depth == 0:
-                return idx, last_code_idx
-            last_code_idx = idx
-            can_start_quote = False
-            idx += 1
-            continue
-        if not ch.isspace():
-            last_code_idx = idx
-        can_start_quote = ch.isspace() or ch in ("[", "{", "}", ",", ":")
-        idx += 1
-    return -1, last_code_idx
-
-
 def _insert_into_designs_section(existing_text: str, additions: list[str]) -> str:
     """Insert YAML list items into the `designs:` section without corrupting later keys."""
-    m_flow = re.search(r"^designs[ \t]*:[ \t]*(\[)", existing_text, re.MULTILINE)
-    if m_flow is not None:
-        open_idx = m_flow.start(1)
-        close_idx, last_code_idx = _find_matching_flow_list_end(existing_text, open_idx)
-        if close_idx != -1:
-            flow_items = [item.lstrip()[2:].strip() for item in additions]
-            joined = ", ".join(flow_items)
-            if last_code_idx is None:
-                after = existing_text[close_idx + 1 :]
-                if re.match(r"^[ \t]*(?:\r?\n|$)", after):
-                    return (
-                        existing_text[: m_flow.start()]
-                        + "designs:\n"
-                        + "\n".join(additions)
-                        + after
-                    )
-                return existing_text[: open_idx + 1] + joined + existing_text[close_idx:]
-            sep = " " if existing_text[last_code_idx] == "," else ", "
-            return (
-                existing_text[: last_code_idx + 1]
-                + sep
-                + joined
-                + existing_text[last_code_idx + 1 :]
-            )
+    from ..yaml_loader import _CoreLoader
+
+    try:
+        root = yaml.compose(existing_text, Loader=_CoreLoader)
+    except yaml.YAMLError:
+        root = None
+    if isinstance(root, yaml.MappingNode):
+        for key_node, val_node in root.value:
+            if (
+                isinstance(key_node, yaml.ScalarNode)
+                and key_node.value == "designs"
+                and isinstance(val_node, yaml.SequenceNode)
+                and val_node.flow_style
+            ):
+                start_search = (
+                    val_node.value[-1].end_mark.index
+                    if val_node.value
+                    else val_node.start_mark.index
+                )
+                close_idx = existing_text.rfind("]", start_search, val_node.end_mark.index + 1)
+                if close_idx != -1:
+                    flow_items = [item.lstrip()[2:].strip() for item in additions]
+                    joined = ", ".join(flow_items)
+                    if not val_node.value:
+                        after = existing_text[close_idx + 1 :]
+                        between = existing_text[val_node.start_mark.index + 1 : close_idx]
+                        if (
+                            not root.flow_style
+                            and "#" not in between
+                            and re.match(r"^[ \t]*(?:\r?\n|$)", after)
+                            and "\n" not in existing_text[key_node.start_mark.index : close_idx]
+                        ):
+                            return (
+                                existing_text[: key_node.start_mark.index]
+                                + "designs:\n"
+                                + "\n".join(additions)
+                                + after
+                            )
+                        return existing_text[:close_idx] + joined + existing_text[close_idx:]
+                    tail = existing_text[start_search:close_idx]
+                    tail_code = re.sub(r"#[^\r\n]*", "", tail)
+                    if "," in tail_code:
+                        sep = "" if tail.endswith((" ", "\t", "\n")) else " "
+                    else:
+                        sep = ", "
+                    return existing_text[:close_idx] + sep + joined + existing_text[close_idx:]
     lines = existing_text.splitlines(keepends=True)
     designs_idx: int | None = None
     for idx, line in enumerate(lines):

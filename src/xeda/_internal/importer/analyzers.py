@@ -551,15 +551,27 @@ def _iter_sv_instances(clean: str) -> Iterator[tuple[str, str]]:
         m_param = _SV_INST_PARAM_START_RE.match(clean, pos)
         if m_param is not None:
             depth = 1
+            in_string = False
+            escaped = False
             idx = m_param.end()
             while idx < n and depth > 0:
                 ch = clean[idx]
-                if ch == ";":
-                    break
-                if ch == "(":
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                elif ch == '"':
+                    in_string = True
+                elif ch == "(":
                     depth += 1
                 elif ch == ")":
                     depth -= 1
+                elif ch == ";":
+                    depth = -1
+                    break
                 idx += 1
             if depth != 0:
                 continue
@@ -568,6 +580,31 @@ def _iter_sv_instances(clean: str) -> Iterator[tuple[str, str]]:
             m_tail = _SV_INST_PLAIN_TAIL_RE.match(clean, pos)
         if m_tail is not None:
             yield callee, m_tail.group(1)
+
+
+def _strip_sv_comments(text: str) -> str:
+    """Remove SystemVerilog/Verilog block and line comments."""
+    clean = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", clean)
+
+
+def _sv_file_declares_module(
+    path: Path,
+    mod_name: str,
+    cache: dict[Path, frozenset[str]] | None = None,
+) -> bool:
+    """Return True when the SystemVerilog or Verilog file declares `mod_name`."""
+    resolved = path.resolve()
+    declared = cache.get(resolved) if cache is not None else None
+    if declared is None:
+        if not resolved.is_file():
+            declared = frozenset()
+        else:
+            clean = _strip_sv_comments(resolved.read_text(encoding="utf-8", errors="replace"))
+            declared = frozenset(m.group(1) for m in _SV_MOD_RE.finditer(clean))
+        if cache is not None:
+            cache[resolved] = declared
+    return mod_name in declared
 
 
 _SV_KEYWORDS = frozenset(
@@ -740,8 +777,7 @@ def analyze_verilog(
             return
         scanned_files.add(f)
         text = f.read_text(encoding="utf-8", errors="replace")
-        clean = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-        clean = re.sub(r"//[^\n]*", "", clean)
+        clean = _strip_sv_comments(text)
         if _SV_PKG_RE.search(clean) and f not in pkg_files:
             pkg_files.append(f)
         for m in _SV_MOD_RE.finditer(clean):
@@ -773,6 +809,7 @@ def analyze_verilog(
     # added files for transitive dependencies; record any still-missing modules after fixed point.
     if filelist and filelist.libdirs:
         probed_missing: set[str] = set()
+        declared_mods_cache: dict[Path, frozenset[str]] = {}
         while True:
             missing_mods = sorted(
                 m for m in instantiated if m not in mod_to_file and m not in probed_missing
@@ -785,7 +822,9 @@ def analyze_verilog(
                 for ldir in filelist.libdirs:
                     for ext in (".sv", ".v"):
                         cand_lib = (ldir / f"{mod_name}{ext}").resolve()
-                        if cand_lib.is_file():
+                        if cand_lib.is_file() and _sv_file_declares_module(
+                            cand_lib, mod_name, declared_mods_cache
+                        ):
                             resolved_lib = cand_lib
                             break
                     if resolved_lib is not None:
@@ -793,7 +832,6 @@ def analyze_verilog(
                 if resolved_lib is not None:
                     if resolved_lib not in ordered_files:
                         ordered_files.append(resolved_lib)
-                    mod_to_file.setdefault(mod_name, resolved_lib)
                     _scan_sv_file(resolved_lib)
                     made_progress = True
                 else:

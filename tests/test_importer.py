@@ -673,6 +673,20 @@ def test_round2_toml_symlink_and_recipe_make_cond(
     )
     rep_quoted = analyze_path(mk_dir, probe_make=True, make_targets=("sim",))
     assert not any(u.kind == "make_cond" for u in rep_quoted.candidates[0].unresolved)
+    assert rep_quoted.candidates[0].rtl_defines == {"MSG": '"a;b"', "FROM_PROBE": True}
+
+    # Unquoted pipe `|` keeps recipe `make_cond` unresolved.
+    monkeypatch.setattr(
+        disc_mod,
+        "probe_makefile",
+        lambda *_a, **_kw: MakeProbeResult(
+            variables={},
+            dry_run_lines=["verilator -DFOO top.sv | cat"],
+            warnings=[],
+        ),
+    )
+    rep_pipe = analyze_path(mk_dir, probe_make=True, make_targets=("sim",))
+    assert any(u.kind == "make_cond" for u in rep_pipe.candidates[0].unresolved)
 
 
 def test_round3_nested_params_vhdl_block_comments_and_register_preflight(tmp_path: Path) -> None:
@@ -735,3 +749,110 @@ def test_round3_nested_params_vhdl_block_comments_and_register_preflight(tmp_pat
     with pytest.raises(OSError):
         emit_import(analyze_path(c_dir, name="c"), register_in=broken_proj)
     assert not (c_dir / "c.yaml").exists()
+
+
+def test_round4_sv_string_parens_ylib_flow_hash_and_make_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. SV instantiation with string parens/semicolon and `-y` candidate module-name check.
+    lib_bad = tmp_path / "lib_bad"
+    lib_bad.mkdir()
+    (lib_bad / "wrong.sv").write_text("module not_wrong; endmodule\n", encoding="utf-8")
+
+    lib_good = tmp_path / "lib_good"
+    lib_good.mkdir()
+    (lib_good / "deep_leaf.sv").write_text(
+        'module deep_leaf #(parameter int W = 1, parameter string TAG = "") '
+        "(input logic clk); endmodule\n",
+        encoding="utf-8",
+    )
+    (lib_good / "wrong.sv").write_text("module wrong; endmodule\n", encoding="utf-8")
+
+    sv_dir = tmp_path / "sv_str_parens"
+    sv_dir.mkdir()
+    (sv_dir / "files.f").write_text("-y ../lib_bad\n-y ../lib_good\ntop.sv\n", encoding="utf-8")
+    (sv_dir / "top.sv").write_text(
+        "module top #(parameter int WIDTH = 8) (input logic clk);\n"
+        '  deep_leaf #(.W($clog2((WIDTH + 1))), .TAG("(a;b)")) u_leaf (.clk(clk));\n'
+        "  wrong u_wrong ();\n"
+        "endmodule\n",
+        encoding="utf-8",
+    )
+    rep_sv = analyze_path(sv_dir)
+    assert not rep_sv.candidates[0].incomplete, rep_sv.candidates[0].unresolved
+    assert "../lib_good/deep_leaf.sv" in rep_sv.candidates[0].rtl_sources
+    assert "../lib_good/wrong.sv" in rep_sv.candidates[0].rtl_sources
+    assert "../lib_bad/wrong.sv" not in rep_sv.candidates[0].rtl_sources
+
+    (sv_dir / "files.f").write_text("-y ../lib_bad\ntop.sv\n", encoding="utf-8")
+    rep_missing = analyze_path(sv_dir)
+    assert rep_missing.candidates[0].incomplete
+    assert any(
+        u.kind == "libdir" and u.name == "wrong" for u in rep_missing.candidates[0].unresolved
+    )
+    assert "../lib_bad/wrong.sv" not in rep_missing.candidates[0].rtl_sources
+
+    # 2. `--register-in` on flow-style `designs: [{file: old#rev.yaml}]` succeeds cleanly.
+    hash_root = tmp_path / "flow_hash"
+    hash_root.mkdir()
+    (hash_root / "old#rev.sv").write_text("module old_rev; endmodule\n", encoding="utf-8")
+    (hash_root / "old#rev.yaml").write_text(
+        "name: old_rev\nrtl:\n  sources:\n    - old#rev.sv\n", encoding="utf-8"
+    )
+    hash_proj = hash_root / "xedaproject.yaml"
+    hash_proj.write_text("designs: [{file: old#rev.yaml}]\n", encoding="utf-8")
+    new_mod = hash_root / "new_mod"
+    new_mod.mkdir()
+    (new_mod / "new_mod.sv").write_text("module new_mod; endmodule\n", encoding="utf-8")
+    res_hash = emit_import(analyze_path(new_mod, name="new_mod"), register_in=hash_proj)
+    assert not res_hash.validation_errors
+    assert set(Project.load(hash_proj).designs) == {"old_rev", "new_mod"}
+
+    # 3. `ifeq` exceeding expansion budget emits `make_cond` without selecting the branch, and
+    #    BSC flag reconciliation preserves non-BSC `rtl.defines` provenance.
+    mk_budget = tmp_path / "mk_budget_cond"
+    mk_budget.mkdir()
+    lines = ["V0 = " + " ".join(["x"] * 64)]
+    for i in range(1, 7):
+        lines.append(f"V{i} = " + " ".join([f"$(V{i - 1})"] * 8))
+    lines.extend(["ifeq ($(V6),)", "TOPFILE = bad.bsv", "endif"])
+    mk_b = mk_budget / "Makefile"
+    mk_b.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    minfo_b = parse_makefile_static(mk_b, env={})
+    assert minfo_b.bsc_top_file is None
+    assert any(
+        u.kind == "make_cond" and u.name == "__expansion_budget__" for u in minfo_b.unresolved
+    )
+
+    from xeda._internal.importer import discovery as disc_mod
+
+    bsc_dir = tmp_path / "bsc_prov_keep"
+    bsc_dir.mkdir()
+    (bsc_dir / "Top.bsv").write_text("package Top; endpackage\n", encoding="utf-8")
+    (bsc_dir / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (bsc_dir / "Makefile").write_text(
+        "TOPFILE = Top.bsv\n"
+        "BSC_COMP_FLAGS = -DOLD_BSC\n"
+        "sim:\n"
+        "\tverilator -DVLT_KEEP top.sv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        disc_mod,
+        "probe_makefile",
+        lambda *_a, **_kw: MakeProbeResult(
+            variables={"BSC_COMP_FLAGS": "-DNEW_BSC"},
+            dry_run_lines=[],
+            warnings=[],
+        ),
+    )
+    rep_bsc = analyze_path(bsc_dir, probe_make=True)
+    assert any(
+        p.field == "rtl.defines" and p.value == "VLT_KEEP" for p in rep_bsc.candidates[0].provenance
+    )
+    assert any(
+        p.field == "rtl.defines" and p.value == "NEW_BSC" for p in rep_bsc.candidates[0].provenance
+    )
+    assert not any(
+        p.field == "rtl.defines" and p.value == "OLD_BSC" for p in rep_bsc.candidates[0].provenance
+    )

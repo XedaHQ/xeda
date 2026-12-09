@@ -115,6 +115,7 @@ class FilelistInfo:
     defines: dict[str, str | bool] = field(default_factory=dict)
     provenance: list[Provenance] = field(default_factory=list)
     unresolved: list[UnresolvedItem] = field(default_factory=list)
+    _subtree_depth: int = field(default=0, repr=False, compare=False)
 
 
 def _expand_vars(
@@ -171,14 +172,6 @@ def parse_filelist(
     cache = _cache if _cache is not None else {}
     budget = _budget if _budget is not None else [1024]
     key = (resolved, root)
-    if key in cache:
-        return cache[key]
-    if key in active:
-        if _cycle_flag is not None:
-            _cycle_flag[0] = True
-        return info
-    if not resolved.is_file():
-        return info
     if _depth > _MAX_FILELIST_DEPTH:
         info.unresolved.append(
             UnresolvedItem(
@@ -190,6 +183,16 @@ def parse_filelist(
         )
         if _cycle_flag is not None:
             _cycle_flag[0] = True
+        return info
+    if key in cache:
+        cached = cache[key]
+        if _depth + cached._subtree_depth <= _MAX_FILELIST_DEPTH:
+            return cached
+    if key in active:
+        if _cycle_flag is not None:
+            _cycle_flag[0] = True
+        return info
+    if not resolved.is_file():
         return info
     if budget[0] <= 0:
         info.unresolved.append(
@@ -248,6 +251,8 @@ def _parse_filelist_body(
     seen_libdirs: set[Path] = set(info.libdirs)
     seen_prov: set[Provenance] = set(info.provenance)
     seen_unres: set[UnresolvedItem] = set(info.unresolved)
+    merged_children: set[tuple[Path, Path]] = set()
+    max_child_depth = 0
 
     for line_no, raw_line in enumerate(raw.splitlines(), start=1):
         line = _strip_line_comment(raw_line).strip()
@@ -403,9 +408,11 @@ def _parse_filelist_body(
                         )
                         continue
                     _append_unique(info.included_filelists, seen_included, nested_path)
+                    child_base = nested_path.parent if tok == "-F" else root
+                    child_key = (nested_path, child_base.resolve())
                     sub = parse_filelist(
                         nested_path,
-                        base_dir=nested_path.parent if tok == "-F" else root,
+                        base_dir=child_base,
                         env=env_map,
                         _active=active,
                         _cache=cache,
@@ -413,6 +420,12 @@ def _parse_filelist_body(
                         _budget=budget,
                         _depth=depth + 1,
                     )
+                    max_child_depth = max(max_child_depth, 1 + sub._subtree_depth)
+                    info.defines.update(sub.defines)
+                    if child_key in cache and child_key in merged_children:
+                        continue
+                    if child_key in cache:
+                        merged_children.add(child_key)
                     for nf in sub.included_filelists:
                         _append_unique(info.included_filelists, seen_included, nf)
                     for f in sub.files:
@@ -421,7 +434,6 @@ def _parse_filelist_body(
                         _append_unique(info.incdirs, seen_incdirs, d)
                     for d in sub.libdirs:
                         _append_unique(info.libdirs, seen_libdirs, d)
-                    info.defines.update(sub.defines)
                     for prov in sub.provenance:
                         _append_unique(info.provenance, seen_prov, prov)
                     for unres in sub.unresolved:
@@ -491,4 +503,5 @@ def _parse_filelist_body(
                         Provenance("rtl.sources", str(f), str(resolved), line_no),
                     )
 
+    info._subtree_depth = max_child_depth
     return info
