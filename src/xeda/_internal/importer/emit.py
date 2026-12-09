@@ -35,12 +35,34 @@ def _lock_for(path: Path) -> threading.Lock:
         return lock
 
 
+def _is_yaml_control_char(ch: str) -> bool:
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F or ch in ("\u2028", "\u2029")
+
+
 def _yaml_str(val: str) -> str:
     """Always double-quote and escape `val` as a YAML 1.2 string scalar."""
-    escaped = (
-        val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+    out: list[str] = []
+    for ch in val:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif _is_yaml_control_char(ch):
+            code = ord(ch)
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            else:
+                out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return f'"{"".join(out)}"'
 
 
 _YAML_INDICATOR_PREFIXES = frozenset("-?:,[]{}#&*!|>'\"%@`")
@@ -55,6 +77,8 @@ def _needs_yaml_quoting(s: str, *, is_key: bool = False) -> bool:
     if len(digits) > 1 and digits.startswith("0") and digits[1:].isdigit():
         return True
     if s[0] in _YAML_INDICATOR_PREFIXES:
+        return True
+    if any(_is_yaml_control_char(ch) for ch in s):
         return True
     special_chars = (":", "#", "[", "]", "{", "}", ",", '"', "'", "\n", "\t")
     if any(ch in s for ch in special_chars):
@@ -251,25 +275,138 @@ def plan_import_files(report: ImportReport) -> dict[str, str]:
     return files
 
 
+def _lexical_target_path(p: Path) -> Path:
+    """Resolve `p`'s parent directory while keeping its final filename (symlink-preserving)."""
+    norm = Path(os.path.normpath(p))
+    return norm.parent.resolve() / norm.name
+
+
+def _read_design_name_or_stem(p: Path, explicit_name: str | None = None) -> str:
+    if explicit_name:
+        return explicit_name
+    from ...errors import DesignError
+    from ..design import _read_design_file
+
+    if p.is_file():
+        try:
+            loaded = _read_design_file(p)
+        except (OSError, DesignError):
+            loaded = None
+        if isinstance(loaded, dict) and isinstance(loaded.get("name"), str) and loaded["name"]:
+            return loaded["name"]
+    return p.stem.removesuffix(".xeda")
+
+
+def _find_matching_flow_list_end(text: str, open_idx: int) -> tuple[int, int | None]:
+    """Return `(close_bracket_idx, last_code_idx_before_close)` for a YAML flow list."""
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    in_comment = False
+    last_code_idx: int | None = None
+    idx = open_idx
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+            idx += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if idx + 1 < n and text[idx + 1] == "'":
+                    last_code_idx = idx + 1
+                    idx += 2
+                    continue
+                in_single = False
+            last_code_idx = idx
+            idx += 1
+            continue
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            last_code_idx = idx
+            idx += 1
+            continue
+        if ch == "#":
+            in_comment = True
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+            last_code_idx = idx
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            last_code_idx = idx
+            idx += 1
+            continue
+        if ch == "[":
+            depth += 1
+            if depth > 1:
+                last_code_idx = idx
+            idx += 1
+            continue
+        if ch == "]":
+            depth -= 1
+            if depth == 0:
+                return idx, last_code_idx
+            last_code_idx = idx
+            idx += 1
+            continue
+        if not ch.isspace():
+            last_code_idx = idx
+        idx += 1
+    return -1, last_code_idx
+
+
 def _insert_into_designs_section(existing_text: str, additions: list[str]) -> str:
     """Insert YAML list items into the `designs:` section without corrupting later keys."""
-    if re.search(r"^designs:\s*\[\s*\]\s*$", existing_text, re.MULTILINE):
-        return re.sub(
-            r"^designs:\s*\[\s*\]\s*$",
-            "designs:\n" + "\n".join(additions),
-            existing_text,
-            count=1,
-            flags=re.MULTILINE,
-        )
+    m_flow = re.search(r"^designs[ \t]*:[ \t]*(\[)", existing_text, re.MULTILINE)
+    if m_flow is not None:
+        open_idx = m_flow.start(1)
+        close_idx, last_code_idx = _find_matching_flow_list_end(existing_text, open_idx)
+        if close_idx != -1:
+            flow_items = [item.lstrip()[2:].strip() for item in additions]
+            joined = ", ".join(flow_items)
+            if last_code_idx is None:
+                after = existing_text[close_idx + 1 :]
+                if re.match(r"^[ \t]*(?:\r?\n|$)", after):
+                    return (
+                        existing_text[: m_flow.start()]
+                        + "designs:\n"
+                        + "\n".join(additions)
+                        + after
+                    )
+                return existing_text[: open_idx + 1] + joined + existing_text[close_idx:]
+            sep = " " if existing_text[last_code_idx] == "," else ", "
+            return (
+                existing_text[: last_code_idx + 1]
+                + sep
+                + joined
+                + existing_text[last_code_idx + 1 :]
+            )
     lines = existing_text.splitlines(keepends=True)
     designs_idx: int | None = None
     for idx, line in enumerate(lines):
-        if re.match(r"^designs\s*:\s*(?:#.*)?$", line):
+        if re.match(r"^designs[ \t]*:[ \t]*(?:null|~)?[ \t]*(?:#.*)?$", line):
             designs_idx = idx
             break
     if designs_idx is None:
         sep = "" if existing_text.endswith("\n") else "\n"
         return existing_text + sep + "designs:\n" + "\n".join(additions) + "\n"
+    lines[designs_idx] = re.sub(
+        r"^(designs[ \t]*:)[ \t]*(?:null|~)([ \t]*(?:#.*)?\r?\n?)$",
+        r"\1\2",
+        lines[designs_idx],
+    )
     insert_at = designs_idx + 1
     while insert_at < len(lines):
         ln = lines[insert_at]
@@ -320,8 +457,11 @@ def emit_import(
         existing_files: set[Path] = set()
         existing_names_to_file: dict[str, Path | None] = {}
 
+        updated_reg_text: str | None = None
+        ready_targets: list[tuple[str, Path]] = []
+
         if reg is not None:
-            from ..yaml_loader import load_yaml
+            from ..yaml_loader import _CoreLoader, load_yaml
 
             if not reg.exists():
                 raise FileNotFoundError(f"Project file {reg} does not exist.")
@@ -349,48 +489,26 @@ def emit_import(
                     raise OSError(f"Invalid project file {reg}: `designs` must be a list.")
                 for entry in raw_designs or ():
                     if isinstance(entry, dict) and isinstance(entry.get("file"), str):
-                        p = (reg.parent / entry["file"]).resolve()
+                        p = _lexical_target_path(reg.parent / entry["file"])
                         existing_files.add(p)
-                        dname: str | None = (
+                        explicit_name = (
                             entry["name"]
                             if isinstance(entry.get("name"), str) and entry["name"]
                             else None
                         )
-                        if not dname and p.is_file():
-                            try:
-                                loaded = load_yaml(p)
-                            except (OSError, yaml.YAMLError):
-                                loaded = None
-                            if (
-                                isinstance(loaded, dict)
-                                and isinstance(loaded.get("name"), str)
-                                and loaded["name"]
-                            ):
-                                dname = loaded["name"]
-                        existing_names_to_file[dname or p.stem] = p
+                        existing_names_to_file[_read_design_name_or_stem(p, explicit_name)] = p
                     elif isinstance(entry, dict) and entry.get("name") is not None:
                         existing_names_to_file[str(entry["name"])] = None
                     elif isinstance(entry, str):
-                        p = (reg.parent / entry).resolve()
+                        p = _lexical_target_path(reg.parent / entry)
                         existing_files.add(p)
-                        str_dname: str | None = None
-                        if p.is_file():
-                            try:
-                                loaded = load_yaml(p)
-                            except (OSError, yaml.YAMLError):
-                                loaded = None
-                            if (
-                                isinstance(loaded, dict)
-                                and isinstance(loaded.get("name"), str)
-                                and loaded["name"]
-                            ):
-                                str_dname = loaded["name"]
-                        existing_names_to_file[str_dname or p.stem] = p
+                        existing_names_to_file[_read_design_name_or_stem(p)] = p
 
+            additions: list[str] = []
             for cand in report.candidates:
                 if cand.incomplete:
                     continue
-                cand_abs = (report.root / cand.design_file).resolve()
+                cand_abs = _lexical_target_path(report.root / cand.design_file)
                 if (
                     cand.name in existing_names_to_file
                     and existing_names_to_file[cand.name] != cand_abs
@@ -398,6 +516,26 @@ def emit_import(
                     raise FileExistsError(
                         f"Project {reg} already declares a design named {cand.name!r}."
                     )
+                ready_targets.append((cand.name, cand_abs))
+                if cand_abs not in existing_files:
+                    rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
+                    additions.append(f"  - {{file: {_yaml_str(rel_to_proj)}}}")
+
+            if additions:
+                candidate_text = _insert_into_designs_section(existing_text, additions)
+                try:
+                    parsed_updated = yaml.load(candidate_text, Loader=_CoreLoader)
+                except yaml.YAMLError as exc:
+                    raise OSError(
+                        f"Failed to update project file {reg}: resulting YAML is invalid ({exc})."
+                    ) from exc
+                if not isinstance(parsed_updated, dict) or not isinstance(
+                    parsed_updated.get("designs"), list
+                ):
+                    raise OSError(
+                        f"Failed to update project file {reg}: resulting `designs` must be a list."
+                    )
+                updated_reg_text = candidate_text
 
         for rel, content in sorted(files.items()):
             dest = report.root / rel
@@ -407,20 +545,9 @@ def emit_import(
             written.append(dest)
 
         if reg is not None:
-            additions: list[str] = []
-            ready_targets: list[tuple[str, Path]] = []
-            for cand in report.candidates:
-                if cand.incomplete:
-                    continue
-                cand_abs = (report.root / cand.design_file).resolve()
-                ready_targets.append((cand.name, cand_abs))
-                if cand_abs not in existing_files:
-                    rel_to_proj = Path(os.path.relpath(cand_abs, reg.parent)).as_posix()
-                    additions.append(f"  - {{file: {_yaml_str(rel_to_proj)}}}")
-            if additions:
-                updated = _insert_into_designs_section(existing_text, additions)
+            if updated_reg_text is not None:
                 with replacing_file(reg, "w", encoding="utf-8", copy_mode_from=reg) as fh:
-                    fh.write(updated)
+                    fh.write(updated_reg_text)
             if ready_targets:
                 registered_path = reg
 

@@ -40,6 +40,7 @@ LINT_TOOLS = ("bsc", "verilator", "slang", "nvc", "ghdl")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _SV_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _BH_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|--[^\n]*|\{-(?!#)[\s\S]*?-\}')
+_VHDL_COMMENT_OR_STR_RE = re.compile(r'"(?:""|[^"])*"|--[^\n]*')
 
 
 def _strip_ansi(text: str) -> str:
@@ -78,6 +79,19 @@ def _bsc_declares_module(sources: Sequence[Any], top: str) -> bool:
             if bh_pat.search(_BH_COMMENT_OR_STR_RE.sub(" ", text)):
                 return True
         elif bsv_pat.search(_SV_COMMENT_OR_STR_RE.sub(" ", text)):
+            return True
+    return False
+
+
+def _vhdl_declares_entity(sources: Sequence[Path], top: str) -> bool:
+    """Return True when any VHDL file in `sources` declares entity `top`."""
+    pat = re.compile(rf"\bentity\s+{re.escape(top)}\s+is\b", re.IGNORECASE)
+    for src in sources:
+        try:
+            text = src.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if pat.search(_VHDL_COMMENT_OR_STR_RE.sub(" ", text)):
             return True
     return False
 
@@ -870,6 +884,50 @@ def _sv_include_dirs(
     return dirs
 
 
+def _sv_effective_top(design: Design, sources: Sequence[Path], *, include_tb: bool) -> str | None:
+    """Return the top module name for Verilator/Slang, omitting foreign-language tops."""
+    from ..design import SourceType
+
+    linting_tb_top = bool(include_tb and design.tb.top)
+    raw_top = design.tb.top[0] if linting_tb_top else design.rtl.top
+    if not raw_top:
+        return None
+    foreign_langs = _design_language_set(design, include_tb=include_tb) - {
+        "Verilog",
+        "SystemVerilog",
+    }
+    if not foreign_langs:
+        return raw_top
+
+    parts = (design.rtl, design.tb) if include_tb else (design.rtl,)
+    hdr_types = {SourceType.VerilogHeader, SourceType.SVHeader}
+    sv_check_paths = [
+        *sources,
+        *(
+            src.file.resolve()
+            for part in parts
+            for src in part.sources
+            if src.file is not None and src.type in hdr_types
+        ),
+    ]
+    if _sv_declares_module(sv_check_paths, raw_top):
+        return raw_top
+    if "Bluespec" in foreign_langs:
+        bsc_sources = [
+            src
+            for part in parts
+            for src in part.sources
+            if src.type in {SourceType.Bluespec, SourceType.BluespecHeader}
+        ]
+        if _bsc_declares_module(bsc_sources, raw_top):
+            return None
+    if "Vhdl" in foreign_langs and _vhdl_declares_entity(
+        _vhdl_sources(design, include_tb=include_tb), raw_top
+    ):
+        return None
+    return raw_top
+
+
 def _lint_verilator(
     design: Design,
     *,
@@ -936,12 +994,7 @@ def _lint_verilator(
         cmd.append("--no-timing")
     if not (werror or cfg.get("warnings_fatal", False)):
         cmd.append("-Wno-fatal")
-    linting_tb_top = bool(include_tb and design.tb.top)
-    raw_top = design.tb.top[0] if linting_tb_top else design.rtl.top
-    multi_lang = len(_design_language_set(design, include_tb=include_tb)) > 1
-    top = (
-        raw_top if (raw_top and (not multi_lang or _sv_declares_module(sources, raw_top))) else None
-    )
+    top = _sv_effective_top(design, sources, include_tb=include_tb)
     if top:
         cmd += ["--top-module", top]
     for inc in _sv_include_dirs(design, cfg, include_tb=include_tb):
@@ -1062,12 +1115,7 @@ def _lint_slang(
         )
     cfg = _flow_table(design, "verilator", local=local)
     cmd = [exe, "--color-diagnostics=false"]
-    linting_tb_top = bool(include_tb and design.tb.top)
-    raw_top = design.tb.top[0] if linting_tb_top else design.rtl.top
-    multi_lang = len(_design_language_set(design, include_tb=include_tb)) > 1
-    top = (
-        raw_top if (raw_top and (not multi_lang or _sv_declares_module(sources, raw_top))) else None
-    )
+    top = _sv_effective_top(design, sources, include_tb=include_tb)
     if top:
         cmd += ["--top", top]
     for inc in _sv_include_dirs(design, cfg, include_tb=include_tb):

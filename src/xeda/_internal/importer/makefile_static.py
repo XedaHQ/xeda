@@ -71,6 +71,32 @@ _BUILTIN_MAKE_FUNCS = frozenset(
     }
 )
 _MAKE_AUTO_VARS = frozenset({"@", "<", "^", "+", "?", "*", "|", "CURDIR", "MAKE", "MAKEFILE_LIST"})
+_IMPORTED_MAKE_VARS = frozenset(
+    {
+        "TOPFILE",
+        "BSVFILE",
+        "TOPMODULE",
+        "TOP_MODULE",
+        "BSC_PATH",
+        "BSV_PATH",
+        "BSC_DIRS",
+        "BSC_FLAGS",
+        "BSCFLAGS",
+        "BSVFLAGS",
+        "BSC_COMPILATION_FLAGS",
+        "VERILOG_SOURCES",
+        "VHDL_SOURCES",
+        "RTL_SOURCES",
+        "SRCS",
+        "TOPLEVEL",
+        "MODULE",
+        "COCOTB_TEST_MODULES",
+    }
+)
+
+
+def _is_imported_make_var(var_name: str) -> bool:
+    return var_name in _IMPORTED_MAKE_VARS or var_name.startswith("BSC_COMP_FLAG")
 
 
 @dataclass
@@ -84,6 +110,7 @@ class MakeVar:
     line: int
     known: bool = True
     unresolved_refs: tuple[str, ...] = ()
+    referenced_vars: tuple[str, ...] = ()
     immediate: bool = False
     cyclic: bool = False
 
@@ -174,8 +201,25 @@ def _expand_expr_inner(
     curdir: Path,
     max_depth: int = 8,
     visiting: frozenset[str] = frozenset(),
+    memo: (
+        dict[tuple[str, frozenset[str], int], tuple[str, tuple[str, ...], frozenset[str]]] | None
+    ) = None,
+    budget: list[int] | None = None,
+    used_vars: set[str] | None = None,
 ) -> tuple[str, list[str], set[str]]:
     """Expand `$(VAR)` / `${VAR}` without executing shell commands, tracking variable cycles."""
+    if memo is None:
+        memo = {}
+    if budget is None:
+        budget = [2048]
+    memo_key = (text, visiting, max_depth)
+    if memo_key in memo:
+        cached_out, cached_unres, cached_cyclic = memo[memo_key]
+        return cached_out, list(cached_unres), set(cached_cyclic)
+    if budget[0] <= 0:
+        return text, ["__expansion_budget__"], set()
+    budget[0] -= 1
+
     unresolved: list[str] = []
     cyclic: set[str] = set()
     blocked: set[str] = set()
@@ -214,6 +258,8 @@ def _expand_expr_inner(
             if head in blocked:
                 return match.group(0)
             if head in visiting:
+                if used_vars is not None:
+                    used_vars.add(head)
                 cyclic.add(head)
                 blocked.add(head)
                 if head not in unresolved:
@@ -221,7 +267,11 @@ def _expand_expr_inner(
                 return match.group(0)
             if head in variables:
                 mv = variables[head]
+                if used_vars is not None:
+                    used_vars.add(head)
                 if mv.immediate:
+                    if used_vars is not None:
+                        used_vars.update(mv.referenced_vars)
                     if not mv.known:
                         refs = mv.unresolved_refs or (head,)
                         for u in refs:
@@ -239,6 +289,11 @@ def _expand_expr_inner(
                     if head not in unresolved:
                         unresolved.append(head)
                     return match.group(0)
+                if budget[0] <= 0:
+                    blocked.add(head)
+                    if "__expansion_budget__" not in unresolved:
+                        unresolved.append("__expansion_budget__")
+                    return match.group(0)
                 sub_exp, sub_unres, sub_cyclic = _expand_expr_inner(
                     mv.raw,
                     variables,
@@ -246,10 +301,15 @@ def _expand_expr_inner(
                     curdir=curdir,
                     max_depth=max_depth - 1,
                     visiting=visiting | {head},
+                    memo=memo,
+                    budget=budget,
+                    used_vars=used_vars,
                 )
                 for u in sub_unres:
                     if u not in unresolved:
                         unresolved.append(u)
+                if "__expansion_budget__" in sub_unres:
+                    blocked.add(head)
                 if sub_cyclic:
                     cyclic.update(sub_cyclic)
                     cyclic.add(head)
@@ -266,10 +326,12 @@ def _expand_expr_inner(
             return match.group(0)
 
         new_out = _VAR_REF_RE.sub(_repl, out)
-        if not changed or new_out == out:
+        if "__expansion_budget__" in unresolved or not changed or new_out == out:
             out = new_out
             break
         out = new_out
+    if "__expansion_budget__" not in unresolved:
+        memo[memo_key] = (out, tuple(unresolved), frozenset(cyclic))
     return out, unresolved, cyclic
 
 
@@ -281,6 +343,7 @@ def _expand_expr(
     curdir: Path,
     max_depth: int = 8,
     visiting: frozenset[str] = frozenset(),
+    used_vars: set[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Expand `$(VAR)` / `${VAR}` without executing shell commands."""
     out, unresolved, _ = _expand_expr_inner(
@@ -290,6 +353,7 @@ def _expand_expr(
         curdir=curdir,
         max_depth=max_depth,
         visiting=visiting,
+        used_vars=used_vars,
     )
     return out, unresolved
 
@@ -536,10 +600,16 @@ def _parse_makefile_body(
             if op == "+=" and name in variables:
                 prev = variables[name]
                 combined_raw = f"{prev.raw} {rhs}".strip()
+                used_refs: set[str] = set()
                 if prev.immediate:
-                    expanded, unres, cyc = _expand_expr_inner(rhs, variables, env, curdir=curdir)
+                    expanded, unres, cyc = _expand_expr_inner(
+                        rhs, variables, env, curdir=curdir, used_vars=used_refs
+                    )
                     combined_exp = f"{prev.expanded} {expanded}".strip()
                     combined_unres = tuple(dict.fromkeys([*prev.unresolved_refs, *unres]))
+                    combined_refs = tuple(
+                        dict.fromkeys([*prev.referenced_vars, *sorted(used_refs)])
+                    )
                     variables[name] = MakeVar(
                         name=name,
                         raw=combined_raw,
@@ -548,6 +618,7 @@ def _parse_makefile_body(
                         line=line_no,
                         known=not combined_unres,
                         unresolved_refs=combined_unres,
+                        referenced_vars=combined_refs,
                         immediate=True,
                         cyclic=prev.cyclic or bool(cyc),
                     )
@@ -558,6 +629,7 @@ def _parse_makefile_body(
                         env,
                         curdir=curdir,
                         visiting=frozenset({name}),
+                        used_vars=used_refs,
                     )
                     variables[name] = MakeVar(
                         name=name,
@@ -567,18 +639,21 @@ def _parse_makefile_body(
                         line=line_no,
                         known=not unres,
                         unresolved_refs=tuple(dict.fromkeys(unres)),
+                        referenced_vars=tuple(sorted(used_refs)),
                         immediate=False,
                         cyclic=bool(cyc),
                     )
             else:
                 is_immediate = op in (":=", "::=")
                 init_visiting = frozenset() if is_immediate else frozenset({name})
+                used_refs = set()
                 expanded, unres, cyc = _expand_expr_inner(
                     rhs,
                     variables,
                     env,
                     curdir=curdir,
                     visiting=init_visiting,
+                    used_vars=used_refs,
                 )
                 variables[name] = MakeVar(
                     name=name,
@@ -588,6 +663,7 @@ def _parse_makefile_body(
                     line=line_no,
                     known=not unres,
                     unresolved_refs=tuple(dict.fromkeys(unres)),
+                    referenced_vars=tuple(sorted(used_refs)),
                     immediate=is_immediate,
                     cyclic=bool(cyc),
                 )
@@ -678,12 +754,14 @@ def parse_makefile_static(
         for name, mv in list(variables.items()):
             if mv.immediate:
                 continue
+            used_refs: set[str] = set()
             exp, unres, cyc = _expand_expr_inner(
                 mv.raw,
                 variables,
                 env_map,
                 curdir=curdir,
                 visiting=frozenset({name}),
+                used_vars=used_refs,
             )
             variables[name] = MakeVar(
                 name=name,
@@ -693,6 +771,7 @@ def parse_makefile_static(
                 line=mv.line,
                 known=not unres,
                 unresolved_refs=tuple(dict.fromkeys(unres)),
+                referenced_vars=tuple(sorted(used_refs)),
                 immediate=False,
                 cyclic=bool(cyc),
             )
@@ -745,8 +824,14 @@ def parse_makefile_static(
             info.cocotb_toplevel = variables["TOPLEVEL"].expanded.strip() or None
 
     # Inspect recipes for `bsc`, `verilator`, `iverilog`, `ghdl`, `nvc` flags.
+    recipe_used_vars: set[str] = set()
+    recipe_budget_hit = False
     for src, line_no, raw_recipe in info.recipes:
-        exp_recipe, unres = _expand_expr(raw_recipe, variables, env_map, curdir=curdir)
+        exp_recipe, unres = _expand_expr(
+            raw_recipe, variables, env_map, curdir=curdir, used_vars=recipe_used_vars
+        )
+        if "__expansion_budget__" in unres:
+            recipe_budget_hit = True
         try:
             toks = shlex.split(exp_recipe)
         except ValueError:
@@ -781,9 +866,15 @@ def parse_makefile_static(
 
     # Record unresolved variables that are clearly required path roots (e.g. `$(REPO)/...` or
     # `REPO ?= $(FLUTE)`), rather than optional empty GNU Make hook variables like `BSC_COMP_FLAG1`.
+    imported_or_referenced_vars: set[str] = set(recipe_used_vars)
+    for var_name, mv in variables.items():
+        if _is_imported_make_var(var_name):
+            imported_or_referenced_vars.add(var_name)
+            imported_or_referenced_vars.update(mv.referenced_vars)
+
     seen_unres: set[str] = {u.name for u in info.unresolved}
     for var_name, mv in variables.items():
-        if mv.cyclic and var_name not in seen_unres:
+        if mv.cyclic and var_name in imported_or_referenced_vars and var_name not in seen_unres:
             seen_unres.add(var_name)
             info.unresolved.append(
                 UnresolvedItem(
@@ -794,6 +885,31 @@ def parse_makefile_static(
                     line=mv.line,
                 )
             )
+        if (
+            "__expansion_budget__" in mv.unresolved_refs
+            and var_name in imported_or_referenced_vars
+            and "__expansion_budget__" not in seen_unres
+        ):
+            seen_unres.add("__expansion_budget__")
+            info.unresolved.append(
+                UnresolvedItem(
+                    kind="make_var",
+                    name="__expansion_budget__",
+                    reason=f"Makefile variable `{var_name}` expansion exceeded maximum budget.",
+                    source=str(mv.source),
+                    line=mv.line,
+                )
+            )
+    if recipe_budget_hit and "__expansion_budget__" not in seen_unres:
+        seen_unres.add("__expansion_budget__")
+        info.unresolved.append(
+            UnresolvedItem(
+                kind="make_var",
+                name="__expansion_budget__",
+                reason="Makefile recipe expansion exceeded maximum budget.",
+                source=str(resolved),
+            )
+        )
     for var_name in ("REPO", "VERILOG_SOURCES", "VHDL_SOURCES", "TOPFILE"):
         found = variables.get(var_name)
         if found and found.unresolved_refs:

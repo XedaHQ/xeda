@@ -13,8 +13,9 @@ import keyword
 import os
 import re
 import shlex
+import stat
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -601,7 +602,9 @@ def _starter_vhdl_tb(name: str, clk: str) -> tuple[str, str]:
 
 def _starter_cocotb(name: str, clk: str) -> tuple[str, str]:
     clk_ref = (
-        f"dut.{clk}" if (clk.isidentifier() and not keyword.iskeyword(clk)) else f"dut[{clk!r}]"
+        f"dut.{clk}"
+        if (clk.isidentifier() and not clk.startswith("_") and not keyword.iskeyword(clk))
+        else f"dut[{clk!r}]"
     )
     py = (
         f"import cocotb\n"
@@ -1092,12 +1095,18 @@ def _snapshot_new_paths(
     return new_files, new_dirs
 
 
-def _rollback_scaffold(new_files: Iterable[Path], new_dirs: Iterable[Path]) -> None:
+def _rollback_scaffold(
+    created_files: Mapping[Path, tuple[int, int]], new_dirs: Iterable[Path]
+) -> None:
     """Remove files and empty directories created during a failed scaffold attempt."""
-    for created_file in new_files:
-        if os.path.lexists(created_file) and (
-            created_file.is_symlink() or not created_file.is_dir()
-        ):
+    for created_file, expected_id in created_files.items():
+        try:
+            st = os.lstat(created_file)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) != expected_id:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
             try:
                 created_file.unlink(missing_ok=True)
             except OSError:
@@ -1110,7 +1119,12 @@ def _rollback_scaffold(new_files: Iterable[Path], new_dirs: Iterable[Path]) -> N
                 pass
 
 
-def write_scaffold(plan: ScaffoldPlan, *, force: bool = False) -> list[Path]:
+def write_scaffold(
+    plan: ScaffoldPlan,
+    *,
+    force: bool = False,
+    _created_inodes: dict[Path, tuple[int, int]] | None = None,
+) -> list[Path]:
     """Write every file in `plan` to disk, refusing to overwrite existing files without `force`."""
     _preflight_destinations(plan.root, plan.files, force=force)
     from .utils import replacing_file
@@ -1119,11 +1133,23 @@ def write_scaffold(plan: ScaffoldPlan, *, force: bool = False) -> list[Path]:
     plan.root.mkdir(parents=True, exist_ok=True)
     for rel, content in sorted(plan.files.items()):
         dest = plan.root / rel
+        existed_before = os.path.lexists(dest)
+        if not force and existed_before:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file(s): {rel}. Pass --force to overwrite."
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_symlink():
             raise OSError(f"Refusing to overwrite symlink {dest}")
         with replacing_file(dest, "w", encoding="utf-8") as fh:
             fh.write(content)
+        if _created_inodes is not None and not existed_before:
+            try:
+                st = os.lstat(dest)
+            except OSError:
+                pass
+            else:
+                _created_inodes[dest] = (st.st_dev, st.st_ino)
         written.append(dest)
     return written
 
@@ -1327,23 +1353,33 @@ def _execute_scaffold(
                 click.echo(f"Error: {exc}", err=True)
             sys.exit(1)
 
-        new_files, new_dirs = _snapshot_new_paths(plan.root, all_rels, extra_dirs)
+        absent_files, new_dirs = _snapshot_new_paths(plan.root, all_rels, extra_dirs)
+        absent_set = set(absent_files)
+        created_inodes: dict[Path, tuple[int, int]] = {}
         try:
-            write_scaffold(plan, force=force)
+            write_scaffold(plan, force=force, _created_inodes=created_inodes)
             if with_skill:
                 from .agent_skill import default_skill_dir, install_skill
 
                 installed = install_skill(default_skill_dir(plan.root), force=force)
+                for installed_path in installed:
+                    if installed_path in absent_set:
+                        try:
+                            st = os.lstat(installed_path)
+                        except OSError:
+                            pass
+                        else:
+                            created_inodes[installed_path] = (st.st_dev, st.st_ino)
                 skill_files = [str(p.relative_to(plan.root)) for p in installed]
         except FileExistsError as exc:
-            _rollback_scaffold(new_files, new_dirs)
+            _rollback_scaffold(created_inodes, new_dirs)
             if json_flag:
                 emit_structured(failure_document("path_exists", str(exc)), "json")
             else:
                 click.echo(f"Error: {exc}", err=True)
             sys.exit(1)
         except OSError as exc:
-            _rollback_scaffold(new_files, new_dirs)
+            _rollback_scaffold(created_inodes, new_dirs)
             if json_flag:
                 emit_structured(failure_document("io_error", str(exc)), "json")
             else:

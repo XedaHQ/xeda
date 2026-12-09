@@ -275,6 +275,55 @@ def test_unset_top_does_not_pass_parameters_and_multilang_auto_scopes_top(
     assert "--top-module" in ver_cmd2 and ver_cmd2[ver_cmd2.index("--top-module") + 1] == "pipe_mul"
     assert "-GWIDTH=32" in ver_cmd2
 
+    v_sub = tmp_path / "sub.v"
+    v_sub.write_text("module sub; endmodule\n", encoding="utf-8")
+    sv_macro_top = tmp_path / "macro_top.sv"
+    sv_macro_top.write_text('`include "defs.svh"\n`DECL_TOP(macro_top)\n', encoding="utf-8")
+    sv_hdr = tmp_path / "defs.svh"
+    sv_hdr.write_text(
+        "`define DECL_TOP(name) module name #(parameter int WIDTH = 8) (); sub u(); endmodule\n",
+        encoding="utf-8",
+    )
+    mixed_v_sv = Design(
+        name="mixed_v_sv",
+        root=tmp_path,
+        rtl={
+            "sources": [str(v_sub), str(sv_macro_top), str(sv_hdr)],
+            "top": "macro_top",
+            "parameters": {"WIDTH": 24},
+        },
+    )
+    for tool_name, top_flag in (("verilator", "--top-module"), ("slang", "--top")):
+        recorded_cmds.clear()
+        res_v_sv = lint_design(mixed_v_sv, tool=tool_name, include_tb=False, cwd=tmp_path)
+        assert res_v_sv.outcome == "passed"
+        assert len(recorded_cmds) == 1
+        cmd = recorded_cmds[0]
+        assert top_flag in cmd and cmd[cmd.index(top_flag) + 1] == "macro_top"
+        if tool_name == "verilator":
+            assert "-GWIDTH=24" in cmd
+        else:
+            assert "-G" in cmd and cmd[cmd.index("-G") + 1] == "WIDTH=24"
+
+    vhdl_ent = tmp_path / "vhdl_top.vhdl"
+    vhdl_ent.write_text("entity vhdl_top is end entity;\n", encoding="utf-8")
+    mixed_vhdl_sv = Design(
+        name="mixed_vhdl_sv",
+        root=tmp_path,
+        rtl={
+            "sources": [str(v_sub), str(vhdl_ent)],
+            "top": "vhdl_top",
+            "parameters": {"WIDTH": 12},
+        },
+    )
+    for tool_name, top_flag in (("verilator", "--top-module"), ("slang", "--top")):
+        recorded_cmds.clear()
+        res_vhdl_sv = lint_design(mixed_vhdl_sv, tool=tool_name, include_tb=False, cwd=tmp_path)
+        assert res_vhdl_sv.outcome == "passed"
+        assert len(recorded_cmds) == 1
+        assert top_flag not in recorded_cmds[0]
+        assert not any(arg.startswith("-G") for arg in recorded_cmds[0])
+
 
 @pytest.mark.real_tool
 def test_lint_cli_real_sv_and_bsc(monkeypatch: pytest.MonkeyPatch) -> None:

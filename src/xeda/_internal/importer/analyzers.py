@@ -140,8 +140,13 @@ class _BsFileInfo:
 
 
 def _strip_bs_comments(text: str, *, is_bh: bool) -> str:
-    # Keep `{-# ... #-}` pragmas intact; strip `-- ...` / `// ...` / `/* ... */` comments.
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    # Keep `{-# ... #-}` pragmas intact; preserve newlines across `/* ... */` blocks.
+    text = re.sub(
+        r"/\*.*?\*/",
+        lambda m: "\n" * m.group(0).count("\n") + " ",
+        text,
+        flags=re.DOTALL,
+    )
     text = re.sub(r"//[^\n]*", "", text)
     if is_bh:
         text = re.sub(r"--[^\n]*", "", text)
@@ -197,7 +202,7 @@ def _parse_bluespec_file(path: Path) -> _BsFileInfo:
     exclusive_groups: list[tuple[str, ...]] = []
     cond_stack: list[list[str] | None] = []
     has_cpp = False
-    for m in _CPP_DIRECTIVE_RE.finditer(raw):
+    for m in _CPP_DIRECTIVE_RE.finditer(text):
         has_cpp = True
         kw, expr = m.group(1), m.group(2)
         expr_clean = re.sub(r"/\*.*?(?:\*/|$)", " ", expr)
@@ -532,7 +537,7 @@ _SV_MOD_RE = re.compile(
     r"\bmodule\s+(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_]*)\b([^;]*);", re.DOTALL
 )
 _SV_INST_RE = re.compile(
-    r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"(?:^|;)[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b"
     r"(?:\s*#\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\))*\)\s*|\s+)"
     r"([A-Za-z_][A-Za-z0-9_]*)\b\s*\(",
     re.MULTILINE,
@@ -908,7 +913,7 @@ def analyze_vhdl(
 
     for f in files:
         raw = f.read_text(encoding="utf-8", errors="replace")
-        clean = re.sub(r"--[^\n]*", "", raw)
+        clean = re.sub(r'--[^\n]*|"(?:""|[^"\n])*"', " ", raw)
         if "std.env" in clean.lower() or re.search(r"\bprocess\s*\(\s*all\s*\)", clean, re.I):
             vhdl_2008 = True
         for m in _VHDL_PKG_RE.finditer(clean):

@@ -16,7 +16,7 @@ from .analyzers import (
 from .filelists import FilelistInfo, parse_filelist
 from .makefile_probe import probe_makefile
 from .makefile_static import StaticMakeInfo, parse_makefile_static
-from .model import ImportCandidate, ImportReport
+from .model import ImportCandidate, ImportReport, Provenance, UnresolvedItem
 
 _SKIP_DIR_NAMES = frozenset(
     {
@@ -146,6 +146,17 @@ def _discover_design_dirs(
             f.is_file() and f.suffix.lower() in _HDL_EXTS for f in child.iterdir()
         )
 
+    def _subtree_has_independent_layout(d: Path, depth: int = 1) -> bool:
+        if depth > 4 or not _is_contained_dir(d) or _should_skip_dir(d.name):
+            return False
+        if _child_has_independent_layout(d):
+            return True
+        try:
+            children = sorted(d.iterdir())
+        except OSError:
+            return False
+        return any(_subtree_has_independent_layout(sub, depth + 1) for sub in children)
+
     def _walk(cur: Path, depth: int) -> None:
         if depth > 4:
             return
@@ -185,7 +196,7 @@ def _discover_design_dirs(
             if direct_hdl or src_hdl:
                 candidates.append(cur)
                 for d in sub_dirs:
-                    if _child_has_independent_layout(d):
+                    if _subtree_has_independent_layout(d):
                         _walk(d, depth + 1)
                 return
             if not any(
@@ -221,31 +232,65 @@ def _merge_filelists(
         reached_nested.update(sub.included_filelists)
         parsed_roots.append((rp, sub))
 
-    surviving = [sub for rp, sub in parsed_roots if rp not in reached_nested] or [
-        sub for _, sub in parsed_roots
-    ]
+    surviving = [
+        sub
+        for i, (rp, sub) in enumerate(parsed_roots)
+        if not any(
+            rp in other_sub.included_filelists
+            for j, (_, other_sub) in enumerate(parsed_roots)
+            if j != i
+        )
+    ] or [sub for _, sub in parsed_roots]
     merged = FilelistInfo()
+    seen_included: set[Path] = set()
+    seen_files: set[Path] = set()
+    seen_incdirs: set[Path] = set()
+    seen_libdirs: set[Path] = set()
+    seen_prov: set[Provenance] = set()
+    seen_unres: set[UnresolvedItem] = set()
     for sub in surviving:
         for nf in sub.included_filelists:
-            if nf not in merged.included_filelists:
+            if nf not in seen_included:
+                seen_included.add(nf)
                 merged.included_filelists.append(nf)
         for f in sub.files:
-            if f not in merged.files:
+            if f not in seen_files:
+                seen_files.add(f)
                 merged.files.append(f)
         for d in sub.incdirs:
-            if d not in merged.incdirs:
+            if d not in seen_incdirs:
+                seen_incdirs.add(d)
                 merged.incdirs.append(d)
         for d in sub.libdirs:
-            if d not in merged.libdirs:
+            if d not in seen_libdirs:
+                seen_libdirs.add(d)
                 merged.libdirs.append(d)
         merged.defines.update(sub.defines)
         for prov in sub.provenance:
-            if prov not in merged.provenance:
+            if prov not in seen_prov:
+                seen_prov.add(prov)
                 merged.provenance.append(prov)
         for unres in sub.unresolved:
-            if unres not in merged.unresolved:
+            if unres not in seen_unres:
+                seen_unres.add(unres)
                 merged.unresolved.append(unres)
     return merged
+
+
+def _bsc_has_recognized_flag(tokens: Sequence[str]) -> bool:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if tok == "-cpp":
+            return True
+        if tok in ("-Xcpp", "-p", "-g") and idx < len(tokens):
+            return True
+        if tok.endswith((".c", ".cc", ".cpp")):
+            return True
+        if tok == "-D" and idx < len(tokens):
+            idx += 1
+    return False
 
 
 def _analyze_single_dir(
@@ -327,7 +372,16 @@ def _analyze_single_dir(
                     make_info.bsc_top_module = _sub_repo(make_info.bsc_top_module)
                 make_info.bsc_search_paths = [_sub_repo(p) for p in make_info.bsc_search_paths]
                 make_info.hdl_sources = [_sub_repo(p) for p in make_info.hdl_sources]
+            dry_run_extracted = False
+            dry_run_has_compound_shell = False
             for line in probed.dry_run_lines:
+                stripped_line = line.lstrip("@- \t")
+                if (
+                    stripped_line == "cd"
+                    or stripped_line.startswith(("cd ", "cd\t"))
+                    or any(op in line for op in ("&&", "||", ";", "$(", "`"))
+                ):
+                    dry_run_has_compound_shell = True
                 try:
                     toks = shlex.split(line)
                 except ValueError:
@@ -336,7 +390,12 @@ def _analyze_single_dir(
                     continue
                 cmd = Path(toks[0].lstrip("@-")).name
                 if cmd == "bsc":
+                    before_prov = len(make_info.provenance)
                     _extract_bsc_flags(toks[1:], make_info, makefile, 0)
+                    if len(make_info.provenance) > before_prov or _bsc_has_recognized_flag(
+                        toks[1:]
+                    ):
+                        dry_run_extracted = True
                 elif cmd in ("verilator", "iverilog"):
                     idx_t = 1
                     while idx_t < len(toks):
@@ -344,25 +403,36 @@ def _analyze_single_dir(
                         idx_t += 1
                         if tok == "-I" and idx_t < len(toks):
                             make_info.include_dirs.append(toks[idx_t])
+                            dry_run_extracted = True
                             idx_t += 1
                         elif tok.startswith("-I") and len(tok) > 2:
                             make_info.include_dirs.append(tok[2:])
+                            dry_run_extracted = True
                         elif tok == "-D" and idx_t < len(toks):
+                            before_prov = len(make_info.provenance)
                             _record_define(
                                 make_info.defines, toks[idx_t], make_info.provenance, makefile, 0
                             )
+                            if len(make_info.provenance) > before_prov:
+                                dry_run_extracted = True
                             idx_t += 1
                         elif tok.startswith("-D") and len(tok) > 2:
+                            before_prov = len(make_info.provenance)
                             _record_define(
                                 make_info.defines, tok[2:], make_info.provenance, makefile, 0
                             )
-                        elif tok.endswith((".sv", ".v")) and tok not in make_info.hdl_sources:
-                            make_info.hdl_sources.append(tok)
+                            if len(make_info.provenance) > before_prov:
+                                dry_run_extracted = True
+                        elif tok.endswith((".sv", ".v")):
+                            if tok not in make_info.hdl_sources:
+                                make_info.hdl_sources.append(tok)
+                            dry_run_extracted = True
                 elif cmd in ("ghdl", "nvc"):
                     for tok in toks[1:]:
                         if tok.startswith("--std="):
                             std = tok.split("=", 1)[1]
                             make_info.vhdl_standard = "2008" if std in ("08", "2008") else std
+                            dry_run_extracted = True
             # Only clear `make_var` unresolved entries that no longer remain unexpanded in fields.
             still_referenced_text = " ".join(
                 [
@@ -379,13 +449,14 @@ def _analyze_single_dir(
                 and f"$({k})" not in still_referenced_text
                 and f"${{{k}}}" not in still_referenced_text
             }
+            dry_run_ok = bool(make_targets) and dry_run_extracted and not dry_run_has_compound_shell
             cleared_cond_items = set()
             if probe_succeeded:
                 queried_set = frozenset(_QUERY_VARS)
                 for cb in make_info.cond_blocks:
                     if cb.has_includes or cb.has_other_directives:
                         continue
-                    if cb.has_recipes and not make_targets:
+                    if cb.has_recipes and not dry_run_ok:
                         continue
                     if cb.assigned_vars <= queried_set and all(
                         v in pvars

@@ -278,6 +278,8 @@ jobs:
           tests/test_fake_openroad.py
           tests/test_verilator_hooks_makefile.py
           tests/test_cli_settings_completion.py
+          tests/test_importer.py
+          tests/test_scaffold.py
           tests/test_liberty_shared.py
           tests/test_liberty_freshness.py
           tests/test_remote_ssh.py

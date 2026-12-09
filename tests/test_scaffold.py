@@ -243,6 +243,27 @@ def test_with_skill_rejects_symlinks_and_non_dir_ancestors_and_rolls_back(
     assert not rollback_dir.exists()
 
 
+def test_rollback_verifies_inodes_before_unlinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+    concurrent_dir = tmp_path / "concurrent_proj"
+
+    def _concurrent_create_and_fail(dest: Path, force: bool = False) -> list[Path]:
+        skill_md = dest / "xeda" / "SKILL.md"
+        skill_md.parent.mkdir(parents=True, exist_ok=True)
+        skill_md.write_text("created concurrently\n", encoding="utf-8")
+        raise FileExistsError("created concurrently")
+
+    monkeypatch.setattr("xeda._internal.agent_skill.install_skill", _concurrent_create_and_fail)
+    res = runner.invoke(cli, ["new", str(concurrent_dir), "--with-skill", "--json"])
+    assert res.exit_code == 1
+    assert (concurrent_dir / ".claude" / "skills" / "xeda" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == "created concurrently\n"
+    assert not (concurrent_dir / "concurrent_proj.yaml").exists()
+
+
 def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> None:
     plan = plan_scaffold(tmp_path / "123-weird name!", lang="bsv")
     assert plan.name.startswith("design_")
@@ -261,6 +282,9 @@ def test_plan_scaffold_sanitizes_name_and_platform_next_cmd(tmp_path: Path) -> N
 
     clk_underscore = plan_scaffold(tmp_path / "clk_us", lang="sv", clock="_clk:10ns")
     assert "_clk" in clk_underscore.files["rtl/clk_us.sv"]
+    uclk = plan_scaffold(tmp_path / "uclk", lang="sv", tb="cocotb", clock="_clk:10ns")
+    assert "dut['_clk']" in uclk.files["tb/test_uclk.py"]
+    assert "dut._clk" not in uclk.files["tb/test_uclk.py"]
     clk_upper_rst = plan_scaffold(tmp_path / "clk_upper", lang="sv", clock="RST:10ns")
     assert "RST," in clk_upper_rst.files["rtl/clk_upper.sv"]
 

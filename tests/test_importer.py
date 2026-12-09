@@ -13,6 +13,7 @@ from xeda import Design, Project
 from xeda._internal.cli import cli
 from xeda._internal.importer import analyze_path, emit_import
 from xeda._internal.importer.filelists import parse_filelist
+from xeda._internal.importer.makefile_probe import MakeProbeResult
 from xeda._internal.importer.makefile_static import parse_makefile_static
 
 
@@ -358,12 +359,23 @@ def test_root_makefile_with_src_and_independent_bsv_ifdefs(tmp_path: Path) -> No
 
 
 def test_review_edge_cases_discovery_filelists_make_and_register(tmp_path: Path) -> None:
-    # 1. Root Makefile + direct top.sv + models/leaf.sv stays unified; multiline SV inst + `-y` secondary module.
+    # 1. Root Makefile + direct top.sv + models/leaf.sv stays unified under project_mode=True;
+    # multiline SV inst + `-y` secondary module + external `-y ../ext_lib` transitive lookup.
     root_proj = tmp_path / "root_with_models"
     (root_proj / "models").mkdir(parents=True)
+    ext_lib = tmp_path / "ext_lib"
+    ext_lib.mkdir()
+    (ext_lib / "ext_leaf.sv").write_text(
+        "module ext_leaf(input logic clk); endmodule\n", encoding="utf-8"
+    )
+    (ext_lib / "ext_mid.sv").write_text(
+        "module ext_mid(input logic clk); ext_leaf u_leaf(.clk(clk)); endmodule\n",
+        encoding="utf-8",
+    )
     (root_proj / "Makefile").write_text("TOPMODULE = top\n", encoding="utf-8")
     (root_proj / "models" / "zeta.sv").write_text(
-        "module zeta(input logic clk); endmodule\nmodule alpha(input logic clk); endmodule\n",
+        "module zeta(input logic clk); ext_mid u_mid(.clk(clk)); endmodule\n"
+        "module alpha(input logic clk); endmodule\n",
         encoding="utf-8",
     )
     (root_proj / "top.sv").write_text(
@@ -383,14 +395,18 @@ def test_review_edge_cases_discovery_filelists_make_and_register(tmp_path: Path)
         encoding="utf-8",
     )
     (root_proj / "b.f").write_text("-f common.f\n+define+D=2\n-f common.f\n", encoding="utf-8")
-    (root_proj / "files.f").write_text("-y models\n-f b.f\ntop.sv\n", encoding="utf-8")
+    (root_proj / "files.f").write_text(
+        "-y models\n-y ../ext_lib\n-f b.f\ntop.sv\n", encoding="utf-8"
+    )
 
-    rep1 = analyze_path(root_proj)
+    rep1 = analyze_path(root_proj, project_mode=True)
     assert len(rep1.candidates) == 1
     c1 = rep1.candidates[0]
     assert not c1.incomplete, c1.unresolved
     assert c1.rtl_top == "top"
     assert c1.rtl_defines["D"] == "1"
+    assert "../ext_lib/ext_mid.sv" in c1.rtl_sources
+    assert "../ext_lib/ext_leaf.sv" in c1.rtl_sources
 
     # 2. Bluespec `#if WIDTH > 3` is not turned into boolean variant targets.
     bsv_dir = tmp_path / "bsv_num"
@@ -438,3 +454,209 @@ def test_review_edge_cases_discovery_filelists_make_and_register(tmp_path: Path)
     )
     assert dup.exit_code == 1
     assert not (bsv_dir / "bsv_num.yaml").exists()
+
+
+def test_round2_importer_fixes(tmp_path: Path) -> None:
+    # 1. VHDL `"use work.fake.all"` inside a string literal does not create a missing dependency.
+    vhdl_dir = tmp_path / "vhdl_str"
+    vhdl_dir.mkdir()
+    (vhdl_dir / "top.vhdl").write_text(
+        "entity top is end entity;\n"
+        "architecture rtl of top is begin\n"
+        '  process begin report "use work.fake.all"; wait; end process;\n'
+        "end architecture;\n",
+        encoding="utf-8",
+    )
+    vrep = analyze_path(vhdl_dir)
+    assert not vrep.candidates[0].incomplete, vrep.candidates[0].unresolved
+
+    # 2. Bluespec commented `#ifdef` / `#elif` directives do not create targets or `cpp: true`.
+    bsv_cmt = tmp_path / "bsv_cmt"
+    bsv_cmt.mkdir()
+    (bsv_cmt / "Top.bsv").write_text(
+        "package Top;\n"
+        "/*\n"
+        "#ifdef FAKE_A\n"
+        "#elif defined(FAKE_B)\n"
+        "#endif\n"
+        "*/\n"
+        "// #ifdef FAKE_C\n"
+        "(* synthesize *)\n"
+        "module mkTop (Empty);\n"
+        "endmodule\n"
+        "endpackage\n",
+        encoding="utf-8",
+    )
+    brep = analyze_path(bsv_cmt)
+    assert brep.candidates[0].targets == {}
+    assert "bsc" not in brep.candidates[0].flows
+
+    # 3. Unused cyclic Make variable does not block import; diamond expansion is memoized/bounded.
+    mk_unused = tmp_path / "mk_unused_cyc"
+    mk_unused.mkdir()
+    (mk_unused / "Top.bsv").write_text(
+        "package Top;\n(* synthesize *)\nmodule mkTop (Empty); endmodule\nendpackage\n",
+        encoding="utf-8",
+    )
+    (mk_unused / "Makefile").write_text(
+        "SCRATCH_A = $(SCRATCH_B)\n"
+        "SCRATCH_B = $(SCRATCH_A)\n"
+        "D0 = x\n"
+        "D1 = $(D0) $(D0)\n"
+        "D2 = $(D1) $(D1)\n"
+        "D3 = $(D2) $(D2)\n"
+        "D4 = $(D3) $(D3)\n"
+        "D5 = $(D4) $(D4)\n"
+        "D6 = $(D5) $(D5)\n"
+        "D7 = $(D6) $(D6)\n"
+        "D8 = $(D7) $(D7)\n"
+        "TOPFILE = Top.bsv\n"
+        "TOPMODULE = mkTop\n",
+        encoding="utf-8",
+    )
+    mrep = analyze_path(mk_unused)
+    assert not mrep.candidates[0].incomplete, mrep.candidates[0].unresolved
+
+    # 4. `--register-in` on flow-style `designs: [{file: ...}]` preserves valid YAML and loads.
+    flow_root = tmp_path / "flow_proj"
+    (flow_root / "other").mkdir(parents=True)
+    (flow_root / "other" / "other.yaml").write_text(
+        "name: other\nrtl:\n  sources:\n    - other.sv\n", encoding="utf-8"
+    )
+    (flow_root / "other" / "other.sv").write_text("module other; endmodule\n", encoding="utf-8")
+    flow_proj_file = flow_root / "xedaproject.yaml"
+    flow_proj_file.write_text('designs: [{file: "other/other.yaml"}]\n', encoding="utf-8")
+
+    sv_mod = flow_root / "added"
+    sv_mod.mkdir()
+    (sv_mod / "added.sv").write_text("module added; endmodule\n", encoding="utf-8")
+    runner = CliRunner()
+    reg_res = runner.invoke(
+        cli, ["import", str(sv_mod), "--register-in", str(flow_proj_file), "--json"]
+    )
+    assert reg_res.exit_code == 0, reg_res.output
+    loaded_proj = Project.load(flow_proj_file)
+    assert set(loaded_proj.designs) == {"other", "added"}
+
+    # 5. Wrapper directory `examples/demo/Makefile` under direct-HDL root is discovered and pruned.
+    wrap_root = tmp_path / "wrap_root"
+    (wrap_root / "models").mkdir(parents=True)
+    (wrap_root / "examples" / "demo").mkdir(parents=True)
+    (wrap_root / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (wrap_root / "models" / "helper.sv").write_text("module helper; endmodule\n", encoding="utf-8")
+    (wrap_root / "examples" / "demo" / "Makefile").write_text(
+        "TOPMODULE = demo_top\n", encoding="utf-8"
+    )
+    (wrap_root / "examples" / "demo" / "demo_top.sv").write_text(
+        "module demo_top; endmodule\n", encoding="utf-8"
+    )
+    wrap_rep = analyze_path(wrap_root, project_mode=True)
+    by_dir = {c.root_dir: c for c in wrap_rep.candidates}
+    assert wrap_root.resolve() in by_dir
+    assert (wrap_root / "examples" / "demo").resolve() in by_dir
+    assert "models/helper.sv" in by_dir[wrap_root.resolve()].rtl_sources
+    assert "examples/demo/demo_top.sv" not in by_dir[wrap_root.resolve()].rtl_sources
+
+    # 6. Cyclic filelist component `a.f <-> b.f` is not dropped when unrelated `c.f` exists,
+    #    and bounded visit budget stops gracefully.
+    fl_dir = tmp_path / "fl_cyc"
+    fl_dir.mkdir()
+    (fl_dir / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
+    (fl_dir / "c.sv").write_text("module c; endmodule\n", encoding="utf-8")
+    (fl_dir / "a.f").write_text("-f b.f\na.sv\n", encoding="utf-8")
+    (fl_dir / "b.f").write_text("-f a.f\n", encoding="utf-8")
+    (fl_dir / "c.f").write_text("c.sv\n", encoding="utf-8")
+    fl_rep = analyze_path(fl_dir)
+    assert set(fl_rep.candidates[0].rtl_sources) == {"a.sv", "c.sv"}
+    budget_info = parse_filelist(fl_dir / "a.f", _budget=[1])
+    assert any(u.kind == "filelist" and "budget" in u.reason for u in budget_info.unresolved)
+
+    # 7. Control characters in emitted YAML strings round-trip cleanly via Design.load.
+    ctrl_dir = tmp_path / "ctrl"
+    ctrl_dir.mkdir()
+    (ctrl_dir / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    ctrl_rep = analyze_path(ctrl_dir, name="ctrl_demo")
+    ctrl_cand = ctrl_rep.candidates[0]
+    ctrl_rep = type(ctrl_rep)(
+        **{
+            **ctrl_rep.__dict__,
+            "candidates": (
+                type(ctrl_cand)(**{**ctrl_cand.__dict__, "description": "line1\r\x07\u2028end"}),
+            ),
+        }
+    )
+    ctrl_emit = emit_import(ctrl_rep)
+    assert not ctrl_emit.validation_errors, ctrl_emit.validation_errors
+    assert Design.load(ctrl_dir / "ctrl_demo.yaml").description == "line1\r\x07\u2028end"
+
+
+def test_round2_toml_symlink_and_recipe_make_cond(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. `--register-in` detects name collision in referenced `.toml` design and preserves
+    #    lexical identity for symlinked design filenames.
+    proj_root = tmp_path / "proj"
+    proj_root.mkdir()
+    (proj_root / "existing.toml").write_text(
+        'name = "taken_name"\n[rtl]\nsources = ["a.sv"]\n', encoding="utf-8"
+    )
+    (proj_root / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
+    proj_yaml = proj_root / "xedaproject.yaml"
+    proj_yaml.write_text('designs:\n  - {file: "existing.toml"}\n', encoding="utf-8")
+
+    new_dir = proj_root / "new_mod"
+    new_dir.mkdir()
+    (new_dir / "new_mod.sv").write_text("module new_mod; endmodule\n", encoding="utf-8")
+    taken_rep = analyze_path(new_dir, name="taken_name")
+    with pytest.raises(FileExistsError):
+        emit_import(taken_rep, register_in=proj_yaml)
+    assert not (new_dir / "taken_name.yaml").exists()
+
+    # Symlinked design path `alias.yaml -> target_design.yaml` compares by lexical filename.
+    (proj_root / "target_design.yaml").write_text(
+        "name: other_name\nrtl:\n  sources:\n    - a.sv\n", encoding="utf-8"
+    )
+    alias_path = proj_root / "alias.yaml"
+    alias_path.symlink_to(proj_root / "target_design.yaml")
+    proj_sym = proj_root / "sym_proj.yaml"
+    proj_sym.write_text('designs:\n  - {file: "alias.yaml"}\n', encoding="utf-8")
+    sym_rep = analyze_path(new_dir, name="other_name")
+    with pytest.raises(FileExistsError):
+        emit_import(sym_rep, register_in=proj_sym)
+
+    # 2. Recipe `make_cond` stays unresolved if dry-run has compound shell syntax (`&&`),
+    #    and clears only when dry-run extracts recognized tool flags without compound syntax.
+    from xeda._internal.importer import discovery as disc_mod
+
+    mk_dir = tmp_path / "mk_cond_recipe"
+    mk_dir.mkdir()
+    (mk_dir / "top.sv").write_text("module top; endmodule\n", encoding="utf-8")
+    (mk_dir / "Makefile").write_text(
+        "ifeq ($(shell uname),Linux)\n" "sim:\n" "\tverilator -DFROM_PROBE top.sv\n" "endif\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        disc_mod,
+        "probe_makefile",
+        lambda *_a, **_kw: MakeProbeResult(
+            variables={},
+            dry_run_lines=["cd sub && verilator -DFROM_PROBE top.sv"],
+            warnings=[],
+        ),
+    )
+    rep_compound = analyze_path(mk_dir, probe_make=True, make_targets=("sim",))
+    assert any(u.kind == "make_cond" for u in rep_compound.candidates[0].unresolved)
+
+    monkeypatch.setattr(
+        disc_mod,
+        "probe_makefile",
+        lambda *_a, **_kw: MakeProbeResult(
+            variables={},
+            dry_run_lines=["verilator -DFROM_PROBE top.sv"],
+            warnings=[],
+        ),
+    )
+    rep_clean = analyze_path(mk_dir, probe_make=True, make_targets=("sim",))
+    assert not any(u.kind == "make_cond" for u in rep_clean.candidates[0].unresolved)
+    assert rep_clean.candidates[0].rtl_defines == {"FROM_PROBE": True}

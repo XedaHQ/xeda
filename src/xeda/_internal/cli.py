@@ -2117,7 +2117,7 @@ def skill_install(dest_dir: Optional[Path], force: bool):
     dest_dir = dest_dir or default_skill_dir()
     try:
         written = install_skill(dest_dir, force=force)
-    except FileExistsError as e:
+    except OSError as e:
         raise click.ClickException(str(e)) from e
     console.print(
         f"Installed the [bold]{SKILL_NAME}[/] skill into [bold]{dest_dir / SKILL_NAME}[/]:"

@@ -146,6 +146,7 @@ def parse_filelist(
     _active: set[tuple[Path, Path]] | None = None,
     _cache: dict[tuple[Path, Path], FilelistInfo] | None = None,
     _cycle_flag: list[bool] | None = None,
+    _budget: list[int] | None = None,
 ) -> FilelistInfo:
     """Parse a `.f` / `.flist` / `.vc` file without executing anything."""
     info = FilelistInfo()
@@ -154,6 +155,7 @@ def parse_filelist(
     env_map = os.environ if env is None else env
     active = _active if _active is not None else set()
     cache = _cache if _cache is not None else {}
+    budget = _budget if _budget is not None else [1024]
     key = (resolved, root)
     if key in cache:
         return cache[key]
@@ -163,6 +165,19 @@ def parse_filelist(
         return info
     if not resolved.is_file():
         return info
+    if budget[0] <= 0:
+        info.unresolved.append(
+            UnresolvedItem(
+                kind="filelist",
+                name=str(resolved.name),
+                reason="Filelist include graph exceeded maximum visit budget (possible cycle).",
+                source=str(resolved),
+            )
+        )
+        if _cycle_flag is not None:
+            _cycle_flag[0] = True
+        return info
+    budget[0] -= 1
     active.add(key)
     local_cycle = [False]
 
@@ -174,6 +189,7 @@ def parse_filelist(
             active=active,
             cache=cache,
             cycle_flag=local_cycle,
+            budget=budget,
             info=info,
         )
         if not local_cycle[0]:
@@ -193,6 +209,7 @@ def _parse_filelist_body(
     active: set[tuple[Path, Path]],
     cache: dict[tuple[Path, Path], FilelistInfo],
     cycle_flag: list[bool],
+    budget: list[int],
     info: FilelistInfo,
 ) -> FilelistInfo:
     raw = resolved.read_text(encoding="utf-8", errors="replace")
@@ -350,25 +367,38 @@ def _parse_filelist_body(
                         _active=active,
                         _cache=cache,
                         _cycle_flag=cycle_flag,
+                        _budget=budget,
                     )
+                    seen_included = set(info.included_filelists)
+                    seen_files = set(info.files)
+                    seen_incdirs = set(info.incdirs)
+                    seen_libdirs = set(info.libdirs)
+                    seen_prov = set(info.provenance)
+                    seen_unres = set(info.unresolved)
                     for nf in sub.included_filelists:
-                        if nf not in info.included_filelists:
+                        if nf not in seen_included:
+                            seen_included.add(nf)
                             info.included_filelists.append(nf)
                     for f in sub.files:
-                        if f not in info.files:
+                        if f not in seen_files:
+                            seen_files.add(f)
                             info.files.append(f)
                     for d in sub.incdirs:
-                        if d not in info.incdirs:
+                        if d not in seen_incdirs:
+                            seen_incdirs.add(d)
                             info.incdirs.append(d)
                     for d in sub.libdirs:
-                        if d not in info.libdirs:
+                        if d not in seen_libdirs:
+                            seen_libdirs.add(d)
                             info.libdirs.append(d)
                     info.defines.update(sub.defines)
                     for prov in sub.provenance:
-                        if prov not in info.provenance:
+                        if prov not in seen_prov:
+                            seen_prov.add(prov)
                             info.provenance.append(prov)
                     for unres in sub.unresolved:
-                        if unres not in info.unresolved:
+                        if unres not in seen_unres:
+                            seen_unres.add(unres)
                             info.unresolved.append(unres)
                 continue
 

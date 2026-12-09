@@ -2164,6 +2164,16 @@ REVIEWED_PY_DELETIONS = {
         "(it enters a directory only by `O_NOFOLLOW` and removes a link as a link); `rmdir` "
         "removes no file",
     ),
+    ("scaffold.py", "created_file.unlink(missing_ok=True)"): (
+        1,
+        "rollback after a failed `xeda new` or `xeda init` attempt: removes only a newly written "
+        "file whose `(st_dev, st_ino)` matches the file this attempt created",
+    ),
+    ("scaffold.py", "created_dir.rmdir()"): (
+        1,
+        "rollback after a failed `xeda new` or `xeda init` attempt: removes only an empty "
+        "directory that this attempt planned to create (`rmdir` removes no file)",
+    ),
 }
 
 
