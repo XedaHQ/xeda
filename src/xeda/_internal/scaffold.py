@@ -1359,9 +1359,11 @@ def _execute_scaffold(
         try:
             write_scaffold(plan, force=force, _created_inodes=created_inodes)
             if with_skill:
-                from .agent_skill import default_skill_dir, install_skill
+                from . import agent_skill
 
-                installed = install_skill(default_skill_dir(plan.root), force=force)
+                installed = agent_skill.install_skill(
+                    agent_skill.default_skill_dir(plan.root), force=force
+                )
                 for installed_path in installed:
                     if installed_path in absent_set:
                         try:

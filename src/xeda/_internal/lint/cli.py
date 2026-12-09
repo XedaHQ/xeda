@@ -111,7 +111,7 @@ def add_lint_command(
         from ..project_cli import format_diagnostic_line
         from ..types import UNSET
         from ..xedaproject import PROJECT_FILE_NAMES, parent_project_hint, resolve_project_file
-        from .adapters import lint_design
+        from . import adapters
         from .types import LintResult
 
         if json_flag:
@@ -185,7 +185,7 @@ def add_lint_command(
                     click.echo(f"Error: {exc}", err=True)
                 sys.exit(2)
         results: list[LintResult] = [
-            lint_design(
+            adapters.lint_design(
                 d,
                 tool=tool,
                 include_tb=include_tb,
