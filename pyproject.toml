@@ -93,7 +93,7 @@ dev = [
     "isort",
     "pylint",
     "tox>=4.67.20",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
 ]
 
 [tool.uv]
